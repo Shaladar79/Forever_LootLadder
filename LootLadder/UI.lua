@@ -77,15 +77,20 @@ function LL:RefreshUI()
             row:SetSize(495, 28)
             row.label = text(row)
             row.label:SetPoint("LEFT", 8, 0)
-            row.label:SetWidth(435)
+            row.label:SetWidth(325)
             row.label:SetJustifyH("LEFT")
             row.remove = button(row, "X", 28, 24)
             row.remove:SetPoint("RIGHT", -8, 0)
+            row.award = button(row, "Award Loot", 108, 24)
+            row.award:SetPoint("RIGHT", row.remove, "LEFT", -6, 0)
             rows[i] = row
         end
         row:ClearAllPoints()
         row:SetPoint("TOPLEFT", listContent, "TOPLEFT", 0, -(i-1)*28)
         row.label:SetText(i .. ".  " .. name)
+        row.award:SetScript("OnClick", function()
+            StaticPopup_Show("LOOTLADDER_AWARD_PLAYER", name, ladder.name, {id=selected, name=name})
+        end)
         row.remove:SetScript("OnClick", function()
             local targetID, targetName = selected, name
             StaticPopup_Show("LOOTLADDER_REMOVE_PLAYER", targetName, ladder.name, {id=targetID, name=targetName})
@@ -200,6 +205,20 @@ function LL:InitializeUI()
     cancel:SetPoint("BOTTOMRIGHT", -55, 16)
     cancel:SetScript("OnClick", function() dialog:Hide() end)
     dialog:SetScript("OnHide", function() edit:ClearFocus(); submitAction = nil end)
+
+    StaticPopupDialogs["LOOTLADDER_AWARD_PLAYER"] = {
+        text = "Award loot to %s and move them to the bottom of %s?",
+        button1 = "Award Loot",
+        button2 = "Cancel",
+        OnAccept = function(self, data)
+            data = data or self.data
+            if not data or not data.id then return end
+            local ok, message = LL:AwardPlayer(data.id, data.name)
+            LL:Print(ok and (data.name .. " moved to the bottom.") or message)
+            LL:RefreshUI()
+        end,
+        timeout = 0, whileDead = true, hideOnEscape = true, preferredIndex = 3,
+    }
 
     StaticPopupDialogs["LOOTLADDER_REMOVE_PLAYER"] = {
         text = "Remove %s from %s?",

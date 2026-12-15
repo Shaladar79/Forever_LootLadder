@@ -1,7 +1,7 @@
 -- Loot Ladder: named, ordered player lists.
 local addonName, LL = ...
 _G.LootLadder = LL
-LL.version = "0.2.0-alpha"
+LL.version = "0.2.1-alpha"
 
 local function clean(value)
     if type(value) ~= "string" then return nil end
@@ -93,6 +93,26 @@ function LL:RecordAward(data)
         timestamp = time(), note = data.note,
     })
     return true, LootLadderDB.history[#LootLadderDB.history]
+end
+
+-- Manual award: logs a priority change without claiming an item was transferred.
+function LL:AwardPlayer(id, player)
+    local ladder = id and self:GetLadder(id)
+    local position = ladder and self:FindPosition(id, player)
+    if not position then return false, "Player not found on this ladder." end
+    local recipient = ladder.players[position]
+    local ok, entry = self:RecordAward({
+        recipient = recipient, ladderID = id, charge = true,
+        mode = LootLadderDB.settings.pugMode and "pug" or "guild",
+        recipientIsGuild = true,
+        note = "Manual ladder award; item not specified.",
+    })
+    if ok then
+        entry.manual = true
+        entry.positionBefore = position
+        entry.positionAfter = #ladder.players
+    end
+    return ok, entry
 end
 
 function LL:Print(message)
