@@ -1,117 +1,152 @@
--- Loot Ladder: first playable foundation (WoW: Forever, Lua 5.1)
+-- Loot Ladder: named, ordered player lists.
 local addonName, LL = ...
 _G.LootLadder = LL
-LL.version = "0.1.0-alpha"
+LL.version = "0.2.0-alpha"
 
-local function cleanName(name)
-    if type(name) ~= "string" then return nil end
-    name = name:match("^%s*(.-)%s*$")
-    if name == "" then return nil end
-    return name
+local function clean(value)
+    if type(value) ~= "string" then return nil end
+    value = value:match("^%s*(.-)%s*$")
+    if value == "" or value:find("[%c|]") then return nil end
+    return value
 end
 
-local function activeTier()
-    return LootLadderDB.settings.tier
+function LL:GetLadder(id)
+    return LootLadderDB.ladders[id or LootLadderDB.settings.selectedLadder]
 end
 
-local function getTier(tier)
-    tier = tier or activeTier()
-    local tiers = LootLadderDB.tiers
-    if not tiers[tier] then
-        tiers[tier] = { main = {}, alt = {} }
+function LL:CreateLadder(name)
+    name = clean(name)
+    if not name or #name > 60 then return false, "Enter a ladder name (1-60 bytes)." end
+    for _, ladder in pairs(LootLadderDB.ladders) do
+        if ladder.name:lower() == name:lower() then return false, "A ladder with that name already exists." end
     end
-    return tiers[tier]
+    local id = tostring(LootLadderDB.nextLadderID)
+    LootLadderDB.nextLadderID = LootLadderDB.nextLadderID + 1
+    LootLadderDB.ladders[id] = { name = name, players = {} }
+    table.insert(LootLadderDB.ladderOrder, id)
+    LootLadderDB.settings.selectedLadder = id
+    return true, id
 end
 
-function LL:GetLadder(kind, tier)
-    if kind ~= "main" and kind ~= "alt" then return nil end
-    return getTier(tier)[kind]
-end
-
-function LL:FindPosition(kind, player, tier)
-    local ladder = self:GetLadder(kind, tier)
-    if not ladder then return nil end
-    for index, name in ipairs(ladder) do
-        if name == player then return index end
-    end
-    return nil
-end
-
-function LL:AddPlayer(kind, player, tier)
-    player = cleanName(player)
-    if not player then return false, "Enter a player name." end
-    local ladder = self:GetLadder(kind, tier)
-    if not ladder then return false, "Choose main or alt." end
-    if self:FindPosition(kind, player, tier) then
-        return false, "Player already exists on this ladder."
-    end
-    table.insert(ladder, player)
-    return true, player .. " added to the bottom of " .. kind .. "."
-end
-
-function LL:MoveToBottom(kind, player, tier)
-    local ladder = self:GetLadder(kind, tier)
-    local position = self:FindPosition(kind, player, tier)
-    if not position then return false, "Player not found on ladder." end
-    table.remove(ladder, position)
-    table.insert(ladder, player)
+function LL:SelectLadder(id)
+    if not self:GetLadder(id) then return false end
+    LootLadderDB.settings.selectedLadder = id
     return true
 end
 
--- This routine records an *approved* loot decision. It never assigns loot in game.
--- PUG roll victories are intentionally not charged against guild ladders.
+function LL:FindPosition(id, player)
+    local ladder = self:GetLadder(id)
+    player = clean(player)
+    if not ladder or not player then return nil end
+    for i, name in ipairs(ladder.players) do
+        if name:lower() == player:lower() then return i end
+    end
+end
+
+function LL:AddPlayer(id, player)
+    local ladder = self:GetLadder(id)
+    if not ladder then return false, "Create or select a ladder first." end
+    player = clean(player)
+    if not player or #player > 80 or player:find("%s") then return false, "Enter a valid character name without spaces." end
+    if self:FindPosition(id, player) then return false, "That player is already on this ladder." end
+    table.insert(ladder.players, player)
+    return true, player .. " added."
+end
+
+function LL:RemovePlayer(id, player)
+    local ladder = self:GetLadder(id)
+    local index = self:FindPosition(id, player)
+    if not ladder or not index then return false, "Player not found." end
+    table.remove(ladder.players, index)
+    return true, player .. " removed."
+end
+
+function LL:MoveToBottom(id, player)
+    local ladder = self:GetLadder(id)
+    local index = self:FindPosition(id, player)
+    if not ladder or not index then return false, "Player not found." end
+    table.insert(ladder.players, table.remove(ladder.players, index))
+    return true
+end
+
+-- Internal API for recording an explicitly approved award; no automatic awarding.
 function LL:RecordAward(data)
     if type(data) ~= "table" then return false, "Missing award data." end
-    local recipient = cleanName(data.recipient)
+    local recipient = clean(data.recipient)
     if not recipient then return false, "Missing recipient." end
     local mode = data.mode or "guild"
-    local kind = data.ladder or "main"
-    local charge = data.charge
     if mode ~= "guild" and mode ~= "pug" then return false, "Invalid mode." end
-    if kind ~= "main" and kind ~= "alt" and kind ~= "offspec" then
-        return false, "Invalid ladder type."
+    local id = data.ladderID or LootLadderDB.settings.selectedLadder
+    local ladder = self:GetLadder(id)
+    local charge = data.charge == true
+    if mode == "pug" and data.recipientIsGuild ~= true then charge = false end
+    local chargedPlayer = clean(data.chargedPlayer) or recipient
+    if charge and (not ladder or not self:FindPosition(id, chargedPlayer)) then
+        return false, "Charged player is not on the selected ladder."
     end
-    if charge == nil then
-        charge = (kind ~= "offspec") and (mode == "guild" or data.recipientIsGuild == true)
-    end
-    local tier = data.tier or activeTier()
-    if charge and not self:FindPosition(kind, recipient, tier) then
-        return false, "Recipient is not on the selected ladder."
-    end
-    local entry = {
-        recipient = recipient,
-        itemID = data.itemID,
-        itemLink = data.itemLink,
-        boss = data.boss or "Unknown",
-        raid = data.raid or "Unknown",
-        tier = tier,
-        ladder = kind,
-        mode = mode,
-        charged = charge and true or false,
-        timestamp = time(),
-        note = data.note,
-    }
-    if entry.charged then self:MoveToBottom(kind, recipient, tier) end
-    table.insert(LootLadderDB.history, entry)
-    return true, entry
+    if charge then self:MoveToBottom(id, chargedPlayer) end
+    table.insert(LootLadderDB.history, {
+        recipient = recipient, itemID = data.itemID, itemLink = data.itemLink,
+        boss = data.boss or "Unknown", raid = data.raid or "Unknown",
+        ladderID = id, ladderName = ladder and ladder.name, mode = mode,
+        charged = charge, chargedPlayer = charge and chargedPlayer or nil,
+        timestamp = time(), note = data.note,
+    })
+    return true, LootLadderDB.history[#LootLadderDB.history]
 end
 
 function LL:Print(message)
     print("|cffd4af37Loot Ladder|r: " .. tostring(message))
 end
 
+function LL:InitializeDB()
+    LootLadderDB = LootLadderDB or {}
+    local db = LootLadderDB
+    db.settings = db.settings or {}
+    db.settings.pugMode = db.settings.pugMode or false
+    db.settings.launcher = db.settings.launcher or { point = "CENTER", x = 160, y = 90, shown = true }
+    db.history = db.history or {}
+    db.ladders = db.ladders or {}
+    db.ladderOrder = db.ladderOrder or {}
+    db.nextLadderID = db.nextLadderID or 1
+    if not db.namedLaddersMigrated then
+        local keys = {}
+        for tier in pairs(db.tiers or {}) do table.insert(keys, tier) end
+        table.sort(keys)
+        for _, tier in ipairs(keys) do
+            for _, kind in ipairs({"main", "alt"}) do
+                local players = db.tiers[tier][kind] or {}
+                if #players > 0 then
+                    local label = tier:gsub("^Tier%s+(%d+)$", "T%1")
+                    local name = (kind == "main" and "Main Ladder " or "Alt Ladder ") .. label
+                    local ok, id = self:CreateLadder(name)
+                    if not ok then
+                        -- Preserve even unusually long or colliding legacy labels.
+                        local n = db.nextLadderID
+                        repeat
+                            ok, id = self:CreateLadder("Imported " .. kind .. " Ladder " .. n)
+                            n = n + 1
+                        until ok
+                    end
+                    for _, player in ipairs(players) do
+                        table.insert(db.ladders[id].players, player)
+                    end
+                end
+            end
+        end
+        db.namedLaddersMigrated = true
+        -- Legacy tables remain intact as a backup, never used for new lists.
+    end
+    if not self:GetLadder(db.settings.selectedLadder) then
+        db.settings.selectedLadder = db.ladderOrder[1]
+    end
+end
+
 local boot = CreateFrame("Frame")
 boot:RegisterEvent("ADDON_LOADED")
 boot:SetScript("OnEvent", function(_, event, name)
     if event ~= "ADDON_LOADED" or name ~= addonName then return end
-    LootLadderDB = LootLadderDB or {}
-    LootLadderDB.settings = LootLadderDB.settings or {}
-    LootLadderDB.settings.tier = LootLadderDB.settings.tier or "Tier 1"
-    LootLadderDB.settings.pugMode = LootLadderDB.settings.pugMode or false
-    LootLadderDB.settings.launcher = LootLadderDB.settings.launcher or { point = "CENTER", x = 160, y = 90, shown = true }
-    LootLadderDB.tiers = LootLadderDB.tiers or {}
-    LootLadderDB.history = LootLadderDB.history or {}
-    getTier()
+    LL:InitializeDB()
     LL:InitializeUI()
     LL:Print("Loaded. Type /lootladder to open the window.")
     boot:UnregisterEvent("ADDON_LOADED")
@@ -125,30 +160,21 @@ SlashCmdList.LOOTLADDER = function(message)
         if rest == "on" then LootLadderDB.settings.pugMode = true
         elseif rest == "off" then LootLadderDB.settings.pugMode = false
         else LL:Print("Usage: /lootladder pug on|off"); return end
-        LL:Print("PUG mode: " .. (LootLadderDB.settings.pugMode and "ON" or "OFF"))
+        LL:RefreshUI()
+    elseif cmd == "new" then
+        local ok, result = LL:CreateLadder(rest)
+        if not ok then LL:Print(result) end
         LL:RefreshUI()
     elseif cmd == "add" then
-        local kind, name = rest:match("^(main|alt)%s+(.+)$")
-        -- Lua patterns do not support alternatives; split explicitly.
-        if not kind then
-            local first, second = rest:match("^(%S+)%s+(.+)$")
-            if first == "main" or first == "alt" then kind, name = first, second end
-        end
-        local ok, result = LL:AddPlayer(kind, name)
+        local ok, result = LL:AddPlayer(nil, rest)
         LL:Print(result)
-        if ok then LL:RefreshUI() end
-    elseif cmd == "tier" then
-        if rest == "" then LL:Print("Current tier: " .. activeTier()); return end
-        LootLadderDB.settings.tier = rest
-        getTier()
         LL:RefreshUI()
-        LL:Print("Current tier: " .. rest)
     elseif cmd == "launcher" then
         local launcher = LootLadderDB.settings.launcher
         launcher.shown = not launcher.shown
         LL:UpdateLauncher()
     elseif cmd == "help" then
-        LL:Print("/lootladder | add main NAME | add alt NAME | tier NAME | pug on|off | launcher")
+        LL:Print("/lootladder | new NAME | add CHARACTER | pug on|off | launcher")
     else
         LL:ToggleUI()
     end

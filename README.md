@@ -1,50 +1,21 @@
 # Loot Ladder — WoW: Forever
 
-Early alpha addon for raid loot tracking and shared Suicide Kings ladders.
+**Version 0.2.0-alpha:** local, named loot ladders and movable launcher. Not raid-ready; no live award interface, automatic loot distribution, or synchronization yet.
 
-**Status:** 0.1.0-alpha scaffold. Not yet raid-ready. Award processing is a Lua API foundation, not an interactive loot awarding feature. No automatic game loot distribution, group sync, item recommendations, or boss database in this version.
+## Installation
 
-## Installation (manual)
+Download the repository ZIP, extract the inner LootLadder directory into the client's Interface/AddOns folder, and restart WoW: Forever. Enable Loot Ladder in AddOns. Target interface: 16001.
 
-1. Download the repository ZIP from GitHub (Code → Download ZIP).
-2. Extract the inner `LootLadder` directory to `World of Warcraft/_forever_/Interface/AddOns/LootLadder/`.
-3. Check that `LootLadder.toc`, `Core.lua`, and `UI.lua` are directly inside the `LootLadder` folder.
-4. Restart the WoW: Forever client, enable **Loot Ladder** in AddOns, and type `/lootladder`.
+## Manage ladders
 
-Current target: Forever interface **16001** (verify if the client changes). This is a first build requiring in-game validation.
+Open with the launcher or /lootladder. Click New Ladder and enter any unique name (for example, Main Ladder T1 or Alt Ladder T1). Each ladder gets a selectable button at the top; the tab region scrolls when needed. Select a ladder and use Add Player to append a character. The X next to a name opens a removal confirmation. Lists and selection persist in SavedVariables. Existing nonempty main/alt lists migrate once to named ladders; the old tables are retained as a backup.
 
-## Commands
+Optional commands: /lootladder new NAME, /lootladder add CHARACTER, /lootladder pug on, /lootladder pug off, /lootladder launcher, /lootladder help.
 
-- `/lootladder` — toggle main window
-- `/lootladder add main Character` — append a main character
-- `/lootladder add alt Character` — append an alt character
-- `/lootladder tier Tier 1` — choose/create tier-specific ladders
-- `/lootladder pug on` or `/lootladder pug off` — select raid distribution mode
-- `/lootladder launcher` — show/hide movable launcher
-- `/lootladder help` — command summary
-
-## Intended distribution policy (future implementation)
-
-- One synchronized MAIN and one ALT ladder per tier across guild raid teams.
-- Mains first. Voluntary alts second, off-spec afterward; exceptions require guild policy decisions.
-- Guild-requested temporary roles may be allowed main priority for that raid.
-- With PUGs contesting an item, eligible participants use open rolls. If a PUG wins, guild ladder does not move. A qualifying guild winner is charged on the applicable main ladder.
-- Track item, boss, raid, recipient, timestamp, decision basis, and audit trail.
-- Loot Council exceptions, limits, corrections, and multi-raid sync need dedicated review before implementation.
-
-## Item suitability architecture
-
-WoW addons cannot perform direct HTTP requests to Wowhead. Item metadata and recommendations must be collected **outside the game**, with permission/terms respected, then bundled as versioned Lua data files. Priority and eligibility are guild policy inputs, not inferred automatically from public best-in-slot lists. WoW: Forever has custom item and class balance changes, so advice requires game-specific verification.
+The PUG toggle records mode preference only; it does not yet implement automatic roll collection or distribution. An internal award API retains history and supports explicitly approved ladder movement.
 
 ## Roadmap
 
-1. **Foundation (current):** loading, saved data, tier ladders, basic view, drag launcher.
-2. **Guild management:** import/export, stable character IDs, rename and alt associations, main/off-spec declarations.
-3. **Award workflow:** linked item entry, roll recording, eligibility validation, confirmations, undo and audit.
-4. **Sync:** addon messages, designated lootmaster, versioned state and conflict resolution across raid teams.
-5. **Item intelligence:** offline source importer, per-class/spec weights and armor policy, boss loot/strategy tabs.
-6. **Distribution:** testing, release ZIP packaging, CurseForge listing, support/donation links.
+Guild roster management, item eligibility and armor priority, award confirmation and audit history, mixed-group roll handling, cross-raid synchronization, offline item data importer (subject to source permissions), boss loot/strategies, release packaging and support links.
 
-## License and contributions
-
-No license has been selected yet; distribution terms should be chosen before accepting contributions or publishing a CurseForge release.
+No license selected yet. In-game verification is required before release.

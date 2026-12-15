@@ -1,8 +1,8 @@
 ## Interface: 16001
 ## Title: Loot Ladder
-## Notes: Raid loot history and Suicide Kings ladders for WoW: Forever
+## Notes: Raid loot history and named loot ladders for WoW: Forever
 ## Author: Shaladar79
-## Version: 0.1.0-alpha
+## Version: 0.2.0-alpha
 ## SavedVariables: LootLadderDB
 
 Core.lua
