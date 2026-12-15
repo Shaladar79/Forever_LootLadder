@@ -1,7 +1,7 @@
 -- Loot Ladder: named, ordered player lists.
 local addonName, LL = ...
 _G.LootLadder = LL
-LL.version = "0.2.1-alpha"
+LL.version = "0.2.2-alpha"
 
 local function clean(value)
     if type(value) ~= "string" then return nil end
@@ -57,15 +57,42 @@ function LL:RemovePlayer(id, player)
     local ladder = self:GetLadder(id)
     local index = self:FindPosition(id, player)
     if not ladder or not index then return false, "Player not found." end
+    if ladder.frozen then ladder.frozen[ladder.players[index]:lower()] = nil end
     table.remove(ladder.players, index)
     return true, player .. " removed."
+end
+
+function LL:IsFrozen(id, player)
+    local ladder = self:GetLadder(id)
+    local index = self:FindPosition(id, player)
+    return ladder and index and ladder.frozen and ladder.frozen[ladder.players[index]:lower()] == true or false
+end
+
+function LL:ToggleFreeze(id, player)
+    local ladder = self:GetLadder(id)
+    local index = self:FindPosition(id, player)
+    if not ladder or not index then return false end
+    ladder.frozen = ladder.frozen or {}
+    local key = ladder.players[index]:lower()
+    ladder.frozen[key] = not ladder.frozen[key] or nil
+    return true
 end
 
 function LL:MoveToBottom(id, player)
     local ladder = self:GetLadder(id)
     local index = self:FindPosition(id, player)
     if not ladder or not index then return false, "Player not found." end
-    table.insert(ladder.players, table.remove(ladder.players, index))
+    if self:IsFrozen(id, player) then return false, "Unfreeze this player before awarding loot." end
+    local slots, movable = {}, {}
+    local winner = ladder.players[index]
+    for i, name in ipairs(ladder.players) do
+        if not self:IsFrozen(id, name) then
+            slots[#slots+1] = i
+            if i ~= index then movable[#movable+1] = name end
+        end
+    end
+    movable[#movable+1] = winner
+    for i, slot in ipairs(slots) do ladder.players[slot] = movable[i] end
     return true
 end
 
@@ -84,7 +111,10 @@ function LL:RecordAward(data)
     if charge and (not ladder or not self:FindPosition(id, chargedPlayer)) then
         return false, "Charged player is not on the selected ladder."
     end
-    if charge then self:MoveToBottom(id, chargedPlayer) end
+    if charge then
+        local ok, message = self:MoveToBottom(id, chargedPlayer)
+        if not ok then return false, message end
+    end
     table.insert(LootLadderDB.history, {
         recipient = recipient, itemID = data.itemID, itemLink = data.itemLink,
         boss = data.boss or "Unknown", raid = data.raid or "Unknown",
@@ -110,7 +140,7 @@ function LL:AwardPlayer(id, player)
     if ok then
         entry.manual = true
         entry.positionBefore = position
-        entry.positionAfter = #ladder.players
+        entry.positionAfter = self:FindPosition(id, recipient)
     end
     return ok, entry
 end

@@ -77,17 +77,27 @@ function LL:RefreshUI()
             row:SetSize(495, 28)
             row.label = text(row)
             row.label:SetPoint("LEFT", 8, 0)
-            row.label:SetWidth(325)
+            row.label:SetWidth(225)
             row.label:SetJustifyH("LEFT")
             row.remove = button(row, "X", 28, 24)
             row.remove:SetPoint("RIGHT", -8, 0)
             row.award = button(row, "Award Loot", 108, 24)
-            row.award:SetPoint("RIGHT", row.remove, "LEFT", -6, 0)
+            row.freeze = button(row, "Freeze", 90, 24)
+            row.freeze:SetPoint("RIGHT", row.remove, "LEFT", -6, 0)
+            row.award:SetPoint("RIGHT", row.freeze, "LEFT", -6, 0)
             rows[i] = row
         end
         row:ClearAllPoints()
         row:SetPoint("TOPLEFT", listContent, "TOPLEFT", 0, -(i-1)*28)
         row.label:SetText(i .. ".  " .. name)
+        local frozen = self:IsFrozen(selected, name)
+        row.freeze:SetText(frozen and "Unfreeze" or "Freeze")
+        row.label:SetTextColor(frozen and 0.45 or 1, frozen and 0.8 or 1, 1)
+        row.award:SetEnabled(not frozen)
+        row.freeze:SetScript("OnClick", function()
+            LL:ToggleFreeze(selected, name)
+            LL:RefreshUI()
+        end)
         row.award:SetScript("OnClick", function()
             StaticPopup_Show("LOOTLADDER_AWARD_PLAYER", name, ladder.name, {id=selected, name=name})
         end)
@@ -207,14 +217,14 @@ function LL:InitializeUI()
     dialog:SetScript("OnHide", function() edit:ClearFocus(); submitAction = nil end)
 
     StaticPopupDialogs["LOOTLADDER_AWARD_PLAYER"] = {
-        text = "Award loot to %s and move them to the bottom of %s?",
+        text = "Award loot to %s and move them to the lowest unfrozen position in %s?",
         button1 = "Award Loot",
         button2 = "Cancel",
         OnAccept = function(self, data)
             data = data or self.data
             if not data or not data.id then return end
             local ok, message = LL:AwardPlayer(data.id, data.name)
-            LL:Print(ok and (data.name .. " moved to the bottom.") or message)
+            LL:Print(ok and (data.name .. " moved to the lowest unfrozen position.") or message)
             LL:RefreshUI()
         end,
         timeout = 0, whileDead = true, hideOnEscape = true, preferredIndex = 3,
