@@ -1,6 +1,11 @@
 -- Standalone regression suite: mock WoW API; run from repo root with lua.
 local guild, rank, rankIndex = "Latch Key Kids","GM",0
 local guilded = true
+local realm = "" -- Forever live hotfix returns an empty realm name
+local rosterReady = false
+local guildLeader = true
+local rosterRequests = 0
+local clock = 1
 local ranks = {"GM","Raid Leaders","Raid Marshals","Lootmaster","Loot Marshals","Officers","Class Mentors","Honored Members","Veterans","Members"}
 local frames, popup = {},nil
 local methods = {}
@@ -39,10 +44,13 @@ function StaticPopup_Show(key,one,two,data) popup={key=key,data=data,one=one,two
 function IsLoggedIn() return true end
 function IsInGuild() return guilded end
 function GetGuildInfo() return guild,rank,rankIndex end
-function GetRealmName() return "Test Realm" end
+function GetRealmName() return realm end
+function IsGuildLeader() return guildLeader end
+function GetTime() return clock end
+C_GuildInfo={GuildRoster=function() rosterRequests=rosterRequests+1 end}
 function UnitFactionGroup() return "Horde" end
 function UnitName() return "Lyteblight" end
-function GuildControlGetNumRanks() return #ranks end
+function GuildControlGetNumRanks() return rosterReady and #ranks or 0 end
 function GuildControlGetRankName(i) return ranks[i] end
 function time() return 12345 end
 local LL={}
@@ -54,9 +62,11 @@ LootLadderDB={settings={selectedLadder="1",launcher={shown=true,point="CENTER",x
     ladderOrder={"1"},nextLadderID=2,history={{recipient="OldWinner"}}}
 LL.loggedIn=true
 LL:InitializeDB()
+-- Start with missing data: the window must not grant access to anyone yet.
+guild,rank,rankIndex=nil,nil,nil
 LL:RefreshGuildContext()
 LL:InitializeUI()
-local firstScope=LL:Scope()
+local firstScope
 local function seq(id,expected)
     assert(table.concat(LL:GetLadder(id).players,",")==expected, "Unexpected ladder order")
 end
@@ -80,7 +90,50 @@ local function accept()
     popup=nil
     StaticPopupDialogs[p.key].OnAccept({},p.data)
 end
+-- First opening before guild data has arrived; retry without reloading.
+LL:ToggleUI()
+assert(not LL:Can("permissions") and not LootLadderPermissionsFrame:IsShown())
+assert(findButton("Refresh Guild Data") and rosterRequests==1)
+assert(not LL:CreateLadder("Denied"))
+guild,rank,rankIndex="Latch Key Kids","GM",0
+clock=7
+-- Test the automatic retry, then the manual button while data is absent.
+local main = assert(LootLadderMainFrame)
+guild,rank,rankIndex=nil,nil,nil
+main.scripts.OnUpdate(main,2)
+assert(rosterRequests==2 and not LootLadderPermissionsFrame:IsShown())
+guild,rank,rankIndex="Latch Key Kids","GM",0
+clock=13
+click("Refresh Guild Data")
+assert(rosterRequests==3)
+firstScope=LL:Scope()
+assert(firstScope=="guild:realm-hidden:horde:latch key kids")
 assert(LL:Can("permissions") and LL:Can("delete"))
+assert(LootLadderPermissionsFrame:IsShown())
+assert(not findButton("Save & Continue").enabled)
+assert(not LL:CompletePermissionsSetup(firstScope))
+rosterReady=true
+LL:RetryGuildData()
+assert(findButton("Save & Continue").enabled)
+-- Closing before completing setup should offer it again on the next opening.
+LL:ToggleUI()
+LL:ToggleUI()
+assert(LootLadderPermissionsFrame:IsShown())
+click("Save & Continue")
+assert(LL.db.settings.permissionsSetupComplete and not LootLadderPermissionsFrame:IsShown())
+LL:ToggleUI()
+LL:ToggleUI()
+assert(not LootLadderPermissionsFrame:IsShown())
+-- GM proof fallback: missing rank metadata still permits setup only for a
+-- verified guild master; do not use a rank name to infer rank index.
+rank,rankIndex=nil,nil
+LL:RefreshGuildContext()
+assert(LL:Can("permissions") and LL.context.index==0)
+guildLeader=false
+LL:RefreshGuildContext()
+assert(not LL:Can("permissions"))
+guildLeader=true
+identity("Latch Key Kids","GM",0)
 assert(LL:IsFrozen("1","C"))
 seq("1","A,B,C,D,E")
 click("Award Loot")
@@ -131,7 +184,7 @@ assert(LL:Can("award") and LL:Can("freeze") and not LL:Can("manage"))
 identity("Latch Key Kids","Loot Marshals",4)
 assert(LL:Can("award") and not LL:Can("create"))
 identity("Latch Key Kids","GM",0)
-click("Permissions")
+click("Settings")
 assert(LootLadderPermissionsFrame:IsShown())
 assert(LL:SetRankPermission(firstScope,9,"Members","freeze",true))
 assert(not LL:SetRankPermission(firstScope,0,"GM","delete",false))
@@ -151,13 +204,13 @@ assert(LL:GetLadder("1"))
 identity("Latch Key Kids","GM",0)
 click("Remove Ladder")
 identity("Another Guild","GM",0)
-assert(#LL.db.ladderOrder==0)
+assert(#LL.db.ladderOrder==0 and LootLadderPermissionsFrame:IsShown())
 local ok,other=LL:CreateLadder("Other")
 assert(ok and other=="1")
 accept()
 assert(LL:GetLadder(other))
 identity("Another Guild","Officer",1)
-assert(not LL:Can("award"))
+assert(not LL:Can("award") and not LootLadderPermissionsFrame:IsShown())
 identity("Latch Key Kids","GM",0)
 assert(LL:Scope()==firstScope and LL:GetLadder("1").name=="Main Ladder T1")
 assert(LL:IsFrozen("1","C"))
@@ -174,4 +227,4 @@ assert(LL:CreateLadder("Personal"))
 guilded=true
 identity("Latch Key Kids","GM",0)
 assert(#LL.db.ladderOrder==1 and #LootLadderDB.ladderOrder==1)
-print("PASS: migration, freeze rotation, awards, deletion, rank access, slash guards, permission overrides, stale popup, scope isolation.")
+print("PASS: hidden realm, delayed guild/rank data, GM setup, rank fallback, migration, freeze rotation, awards, deletion, rank access, slash guards, permission overrides, stale popup, scope isolation.")

@@ -1,7 +1,7 @@
 -- Loot Ladder: named, ordered player lists.
 local addonName, LL = ...
 _G.LootLadder = LL
-LL.version = "0.3.0-alpha"
+LL.version = "0.3.1-alpha"
 
 local function clean(value)
     if type(value) ~= "string" then return nil end
@@ -174,9 +174,40 @@ function LL:Print(message)
     print("|cffd4af37Loot Ladder|r: " .. tostring(message))
 end
 
+-- Request the roster on login, first opening, and while data is pending.
+-- Throttle requests so opening or repeated events cannot spam the server.
+function LL:RequestGuildData()
+    if not self.loggedIn or not IsInGuild or not IsInGuild() then return end
+    local now = GetTime and GetTime() or time()
+    if self.lastRosterRequest and now - self.lastRosterRequest < 5 then return end
+    self.lastRosterRequest = now
+    if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster()
+    elseif GuildRoster then GuildRoster() end
+end
+
+function LL:RetryGuildData()
+    if IsLoggedIn and IsLoggedIn() then self.loggedIn = true end
+    self:RequestGuildData()
+    self:RefreshGuildContext()
+    self:RefreshUI()
+end
+
+function LL:DebugGuildData()
+    local name,rank,index
+    if GetGuildInfo then name,rank,index = GetGuildInfo("player") end
+    local realm = GetRealmName and GetRealmName()
+    self:Print("v" .. self.version .. " | loggedIn=" .. tostring(self.loggedIn)
+        .. " | inGuild=" .. tostring(IsInGuild and IsInGuild())
+        .. " | guild=" .. tostring(name) .. " | rank=" .. tostring(rank)
+        .. " | index=" .. tostring(index) .. " | leader=" .. tostring(IsGuildLeader and IsGuildLeader())
+        .. " | realm=" .. ((realm and realm ~= "") and "available" or "hidden")
+        .. " | faction=" .. tostring(UnitFactionGroup and UnitFactionGroup("player")))
+end
+
 local boot = CreateFrame("Frame")
 boot:RegisterEvent("ADDON_LOADED")
 boot:RegisterEvent("PLAYER_LOGIN")
+boot:RegisterEvent("PLAYER_ENTERING_WORLD")
 boot:RegisterEvent("PLAYER_GUILD_UPDATE")
 boot:RegisterEvent("GUILD_ROSTER_UPDATE")
 -- Older clients may not expose every event.
@@ -191,12 +222,9 @@ boot:SetScript("OnEvent",function(_,event,name)
         LL:Print("Loaded. Type /lootladder to open the window.")
         boot:UnregisterEvent("ADDON_LOADED")
     elseif LootLadderDB and LL.db then
-        if event == "PLAYER_LOGIN" then LL.loggedIn = true end
-        if event == "PLAYER_LOGIN" or event == "PLAYER_GUILD_UPDATE" then
-            if IsInGuild and IsInGuild() then
-                if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster()
-                elseif GuildRoster then GuildRoster() end
-            end
+        if event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" then LL.loggedIn = true end
+        if event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" or event == "PLAYER_GUILD_UPDATE" then
+            LL:RequestGuildData()
         end
         LL:RefreshGuildContext()
         LL:RefreshUI()
@@ -224,8 +252,11 @@ SlashCmdList.LOOTLADDER = function(message)
         local launcher = LootLadderDB.settings.launcher
         launcher.shown = not launcher.shown
         LL:UpdateLauncher()
+    elseif cmd == "debug" then
+        LL:RetryGuildData()
+        LL:DebugGuildData()
     elseif cmd == "help" then
-        LL:Print("/lootladder | new NAME | add CHARACTER | pug on|off | launcher")
+        LL:Print("/lootladder | new NAME | add CHARACTER | pug on|off | launcher | debug")
     else
         LL:ToggleUI()
     end

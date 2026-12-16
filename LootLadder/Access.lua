@@ -23,12 +23,25 @@ local function identity()
     if not LL.loggedIn or type(IsInGuild) ~= "function" or type(GetGuildInfo) ~= "function" then return nil end
     local realm = GetRealmName and GetRealmName()
     local faction = UnitFactionGroup and UnitFactionGroup("player")
-    if type(realm) ~= "string" or realm == "" or type(faction) ~= "string" or faction == "" then return nil end
+    -- Forever 1.60.1 deliberately hides realm names/IDs. Respect that restriction:
+    -- use a fixed local namespace when the name is unavailable; never recover the ID.
+    if type(realm) ~= "string" or realm == "" then realm = "realm-hidden" end
+    if type(faction) ~= "string" or faction == "" then return nil end
     local name, rank, index, guildRealm = GetGuildInfo("player")
     local guilded = IsInGuild()
     if type(name) == "string" and name ~= "" then
         if not guilded then return nil end
-        if type(index) ~= "number" or index < 0 or type(rank) ~= "string" or rank == "" then return nil end
+        -- A verified guild leader can enter setup even if their rank record lags.
+        -- Never infer leadership from the display name of a rank.
+        if type(index) ~= "number" or index < 0 then
+            if type(IsGuildLeader) ~= "function" or not IsGuildLeader() then return nil end
+            index, rank = 0, nil
+        end
+        if type(rank) ~= "string" or rank == "" then
+            if index ~= 0 then return nil end
+            rank = (GuildControlGetRankName and GuildControlGetRankName(1)) or "Guild Master"
+            if type(rank) ~= "string" or rank == "" then rank = "Guild Master" end
+        end
         if type(guildRealm) == "string" and guildRealm ~= "" then realm = guildRealm end
         return {key=scopeKey("guild",realm,faction,name), guild=name, rank=rank,index=index}
     end
@@ -89,7 +102,15 @@ function LL:GetGuildRanks()
         local name = GuildControlGetRankName(i)
         if type(name) == "string" and name ~= "" then result[#result+1] = {index=i-1,name=name} end
     end
-    return result
+    return result, count > 0 and #result == count
+end
+
+function LL:CompletePermissionsSetup(scope)
+    if not self:Can("permissions") or scope ~= self:Scope() then return false,"Guild master only." end
+    local _,ready = self:GetGuildRanks()
+    if not ready then return false,"Wait for all guild ranks to load." end
+    self.db.settings.permissionsSetupComplete = true
+    return true
 end
 
 function LL:SetRankPermission(scope,index,rank,action,enabled)

@@ -7,6 +7,9 @@ local submitAction
 local lastSelected, lastScope
 local newButton, removeButton, permissionButton, status
 local permissionsFrame, permissionsContent, permissionRows, permissionHint
+local permissionDone, permissionTitle, refreshButton
+local setupOfferedScope, setupScope, ranksReady
+local openTime = 0
 local inputScope
 
 local function button(parent, label, width, height)
@@ -57,9 +60,16 @@ local permissionColumns = {
 function LL:RefreshPermissions()
     if not permissionsFrame or not permissionsFrame:IsShown() then return end
     if not self:Can("permissions") then permissionsFrame:Hide(); return end
-    local ranks = self:GetGuildRanks()
-    permissionHint:SetText(#ranks > 0 and "Local settings only. Guild-wide changes will sync in a later version."
-        or "Guild ranks not available yet. Open your guild roster and try again.")
+    local ranks,ready = self:GetGuildRanks()
+    ranksReady = ready == true
+    local firstSetup = not self.db.settings.permissionsSetupComplete
+    permissionTitle:SetText(firstSetup and "First-time Guild Setup" or "Guild Rank Permissions")
+    permissionHint:SetText(ranksReady and (firstSetup and
+        "Choose rank permissions, then Save & Continue. Changes are local for now."
+        or "Local settings only. Guild-wide changes will sync in a later version.")
+        or "Waiting for guild ranks. Use Refresh Ranks or open your guild roster.")
+    permissionDone:SetText(firstSetup and "Save & Continue" or "Done")
+    permissionDone:SetEnabled(ranksReady or not firstSetup)
     for i,r in ipairs(ranks) do
         local row = permissionRows[i]
         if not row then
@@ -108,9 +118,9 @@ local function initializePermissions()
     permissionsFrame:EnableMouse(true)
     permissionsFrame:SetBackdrop({bgFile="Interface\\DialogFrame\\UI-DialogBox-Background",edgeFile="Interface\\Tooltips\\UI-Tooltip-Border",edgeSize=16,insets={left=4,right=4,top=4,bottom=4}})
     permissionsFrame:Hide()
-    local title = text(permissionsFrame,"GameFontNormalLarge")
-    title:SetPoint("TOP",0,-16)
-    title:SetText("Guild Rank Permissions")
+    permissionTitle = text(permissionsFrame,"GameFontNormalLarge")
+    permissionTitle:SetPoint("TOP",0,-16)
+    permissionTitle:SetText("Guild Rank Permissions")
     local close = CreateFrame("Button",nil,permissionsFrame,"UIPanelCloseButton")
     close:SetPoint("TOPRIGHT",-3,-3)
     permissionHint = text(permissionsFrame,"GameFontHighlightSmall")
@@ -129,14 +139,48 @@ local function initializePermissions()
     end
     local scroll = CreateFrame("ScrollFrame",nil,permissionsFrame,"UIPanelScrollFrameTemplate")
     scroll:SetPoint("TOPLEFT",15,-105)
-    scroll:SetPoint("BOTTOMRIGHT",-30,40)
+    scroll:SetPoint("BOTTOMRIGHT",-30,68)
     permissionsContent = CreateFrame("Frame",nil,scroll)
     permissionsContent:SetSize(505,30)
     scroll:SetScrollChild(permissionsContent)
     permissionRows = {}
     local note = text(permissionsFrame,"GameFontHighlightSmall")
-    note:SetPoint("BOTTOM",0,15)
+    note:SetPoint("BOTTOM",0,45)
     note:SetText("Players = add/remove. GM access is always enabled.")
+    local refresh = button(permissionsFrame,"Refresh Ranks",140,26)
+    refresh:SetPoint("BOTTOMLEFT",20,12)
+    refresh:SetScript("OnClick",function() LL:RetryGuildData() end)
+    permissionDone = button(permissionsFrame,"Save & Continue",150,26)
+    permissionDone:SetPoint("BOTTOMRIGHT",-20,12)
+    permissionDone:SetScript("OnClick",function()
+        if not LL:Can("permissions") or not LL:SameScope(setupScope) then
+            permissionsFrame:Hide()
+            LL:RetryGuildData()
+            return
+        end
+        if not LL.db.settings.permissionsSetupComplete then
+            local ok,message = LL:CompletePermissionsSetup(setupScope)
+            if not ok then LL:Print(message); return end
+        end
+        permissionsFrame:Hide()
+        LL:RefreshUI()
+    end)
+end
+
+local function openPermissions()
+    if not LL:Can("permissions") then return end
+    setupScope = LL:Scope()
+    setupOfferedScope = setupScope
+    permissionsFrame:Show()
+    LL:RefreshPermissions()
+end
+
+function LL:MaybeOpenGuildSetup()
+    local scope = self:Scope()
+    if frame:IsShown() and scope and setupOfferedScope ~= scope and self:Can("permissions")
+        and not self.db.settings.permissionsSetupComplete then
+        openPermissions()
+    end
 end
 
 function LL:RefreshUI()
@@ -149,10 +193,12 @@ function LL:RefreshUI()
         if dialog and dialog:IsShown() then dialog:Hide() end
         if permissionsFrame and permissionsFrame:IsShown() then permissionsFrame:Hide() end
         lastSelected = nil
+        setupOfferedScope = nil
     end
     lastScope = scope
     local access = self:HasEditAccess() and "Editor" or "Read only"
     status:SetText(ctx and ((ctx.personal and "Personal mode" or (ctx.guild .. " | " .. ctx.rank)) .. " | " .. access .. " | Local only") or "Waiting for guild/rank data...")
+    showControl(refreshButton,not ctx)
     showControl(newButton,self:Can("create"))
     showControl(removeButton,self:Can("delete"))
     showControl(permissionButton,self:Can("permissions"))
@@ -187,7 +233,8 @@ function LL:RefreshUI()
     for i = #db.ladderOrder + 1, #tabs do tabs[i]:Hide() end
     tabContent:SetHeight(math.max(30, math.ceil(#db.ladderOrder/3)*28))
     heading:SetText(ladder and (ladder.name .. " (" .. #ladder.players .. " players)") or
-        (self:Can("create") and "Create a new ladder to get started." or "No local ladders. Guild sync is not available yet."))
+        (not ctx and "Waiting for guild data. Click Refresh Guild Data to retry."
+        or (self:Can("create") and "Create a new ladder to get started." or "No local ladders. Guild sync is not available yet.")))
     addButton:SetEnabled(ladder ~= nil)
     local players = ladder and ladder.players or {}
     for i, name in ipairs(players) do
@@ -237,12 +284,18 @@ function LL:RefreshUI()
     if lastSelected ~= selected then listScroll:SetVerticalScroll(0) end
     lastSelected = selected
     self:RefreshPermissions()
+    self:MaybeOpenGuildSetup()
 end
 
 function LL:ToggleUI()
     if not frame then return end
     if frame:IsShown() then frame:Hide()
-    else self:RefreshGuildContext(); self:RefreshUI(); frame:Show() end
+    else
+        setupOfferedScope = nil
+        openTime = 0
+        frame:Show()
+        self:RetryGuildData()
+    end
 end
 
 function LL:UpdateLauncher()
@@ -289,13 +342,16 @@ function LL:InitializeUI()
         if ladder then StaticPopup_Show("LOOTLADDER_REMOVE_LADDER",ladder.name,nil,{id=id,scope=LL:Scope()}) end
     end)
 
-    permissionButton = button(frame,"Permissions",110,26)
+    permissionButton = button(frame,"Settings",110,26)
     permissionButton:SetPoint("LEFT",removeButton,"RIGHT",5,0)
     permissionButton:SetScript("OnClick",function()
-        if not LL:Can("permissions") then return end
-        permissionsFrame:Show()
-        LL:RefreshPermissions()
+        openPermissions()
+        LL:RequestGuildData()
     end)
+
+    refreshButton = button(frame,"Refresh Guild Data",165,26)
+    refreshButton:SetPoint("TOPLEFT",20,-46)
+    refreshButton:SetScript("OnClick",function() LL:RetryGuildData() end)
 
     mode = button(frame, "PUG Mode: OFF", 140, 26)
     mode:SetPoint("TOPRIGHT", -20, -46)
@@ -370,6 +426,16 @@ function LL:InitializeUI()
     frame:SetScript("OnHide",function()
         dialog:Hide()
         permissionsFrame:Hide()
+        setupOfferedScope = nil
+    end)
+    frame:SetScript("OnUpdate",function(_,elapsed)
+        -- Retry automatically if the client loaded the window before guild data.
+        if LL.context and (not permissionsFrame:IsShown() or ranksReady) then openTime=0; return end
+        openTime = openTime + elapsed
+        if openTime >= 2 then
+            openTime = 0
+            LL:RetryGuildData()
+        end
     end)
 
     StaticPopupDialogs["LOOTLADDER_REMOVE_LADDER"] = {
