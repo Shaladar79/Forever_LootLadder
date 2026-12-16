@@ -1,7 +1,7 @@
 -- Loot Ladder: named, ordered player lists.
 local addonName, LL = ...
 _G.LootLadder = LL
-LL.version = "0.2.2-alpha"
+LL.version = "0.3.0-alpha"
 
 local function clean(value)
     if type(value) ~= "string" then return nil end
@@ -11,27 +11,46 @@ local function clean(value)
 end
 
 function LL:GetLadder(id)
-    return LootLadderDB.ladders[id or LootLadderDB.settings.selectedLadder]
+    return self.db.ladders[id or self.db.settings.selectedLadder]
 end
 
 function LL:CreateLadder(name)
+    if not self:Can("create") then return false, "You do not have permission for this action." end
     name = clean(name)
     if not name or #name > 60 then return false, "Enter a ladder name (1-60 bytes)." end
-    for _, ladder in pairs(LootLadderDB.ladders) do
+    for _, ladder in pairs(self.db.ladders) do
         if ladder.name:lower() == name:lower() then return false, "A ladder with that name already exists." end
     end
-    local id = tostring(LootLadderDB.nextLadderID)
-    LootLadderDB.nextLadderID = LootLadderDB.nextLadderID + 1
-    LootLadderDB.ladders[id] = { name = name, players = {} }
-    table.insert(LootLadderDB.ladderOrder, id)
-    LootLadderDB.settings.selectedLadder = id
+    local id = tostring(self.db.nextLadderID)
+    self.db.nextLadderID = self.db.nextLadderID + 1
+    self.db.ladders[id] = { name = name, players = {} }
+    table.insert(self.db.ladderOrder, id)
+    self.db.settings.selectedLadder = id
     return true, id
 end
 
 function LL:SelectLadder(id)
     if not self:GetLadder(id) then return false end
-    LootLadderDB.settings.selectedLadder = id
+    self.db.settings.selectedLadder = id
     return true
+end
+
+function LL:RemoveLadder(id)
+    if not self:Can("delete") then return false,"You do not have permission to remove ladders." end
+    if not id or not self.db.ladders[id] then return false,"Select a ladder first." end
+    local name = self.db.ladders[id].name
+    for i,key in ipairs(self.db.ladderOrder) do
+        if key == id then
+            table.remove(self.db.ladderOrder,i)
+            if self.db.settings.selectedLadder == id then
+                self.db.settings.selectedLadder = self.db.ladderOrder[i] or self.db.ladderOrder[i-1]
+            end
+            break
+        end
+    end
+    self.db.ladders[id] = nil
+    -- Award history intentionally remains available.
+    return true,name .. " removed."
 end
 
 function LL:FindPosition(id, player)
@@ -44,6 +63,7 @@ function LL:FindPosition(id, player)
 end
 
 function LL:AddPlayer(id, player)
+    if not self:Can("manage") then return false, "You do not have permission for this action." end
     local ladder = self:GetLadder(id)
     if not ladder then return false, "Create or select a ladder first." end
     player = clean(player)
@@ -54,6 +74,7 @@ function LL:AddPlayer(id, player)
 end
 
 function LL:RemovePlayer(id, player)
+    if not self:Can("manage") then return false, "You do not have permission for this action." end
     local ladder = self:GetLadder(id)
     local index = self:FindPosition(id, player)
     if not ladder or not index then return false, "Player not found." end
@@ -69,6 +90,7 @@ function LL:IsFrozen(id, player)
 end
 
 function LL:ToggleFreeze(id, player)
+    if not self:Can("freeze") then return false, "You do not have permission for this action." end
     local ladder = self:GetLadder(id)
     local index = self:FindPosition(id, player)
     if not ladder or not index then return false end
@@ -79,6 +101,7 @@ function LL:ToggleFreeze(id, player)
 end
 
 function LL:MoveToBottom(id, player)
+    if not self:Can("award") then return false, "You do not have permission for this action." end
     local ladder = self:GetLadder(id)
     local index = self:FindPosition(id, player)
     if not ladder or not index then return false, "Player not found." end
@@ -98,12 +121,13 @@ end
 
 -- Internal API for recording an explicitly approved award; no automatic awarding.
 function LL:RecordAward(data)
+    if not self:Can("award") then return false, "You do not have permission for this action." end
     if type(data) ~= "table" then return false, "Missing award data." end
     local recipient = clean(data.recipient)
     if not recipient then return false, "Missing recipient." end
     local mode = data.mode or "guild"
     if mode ~= "guild" and mode ~= "pug" then return false, "Invalid mode." end
-    local id = data.ladderID or LootLadderDB.settings.selectedLadder
+    local id = data.ladderID or self.db.settings.selectedLadder
     local ladder = self:GetLadder(id)
     local charge = data.charge == true
     if mode == "pug" and data.recipientIsGuild ~= true then charge = false end
@@ -115,25 +139,26 @@ function LL:RecordAward(data)
         local ok, message = self:MoveToBottom(id, chargedPlayer)
         if not ok then return false, message end
     end
-    table.insert(LootLadderDB.history, {
+    table.insert(self.db.history, {
         recipient = recipient, itemID = data.itemID, itemLink = data.itemLink,
         boss = data.boss or "Unknown", raid = data.raid or "Unknown",
         ladderID = id, ladderName = ladder and ladder.name, mode = mode,
         charged = charge, chargedPlayer = charge and chargedPlayer or nil,
         timestamp = time(), note = data.note,
     })
-    return true, LootLadderDB.history[#LootLadderDB.history]
+    return true, self.db.history[#self.db.history]
 end
 
 -- Manual award: logs a priority change without claiming an item was transferred.
 function LL:AwardPlayer(id, player)
+    if not self:Can("award") then return false, "You do not have permission for this action." end
     local ladder = id and self:GetLadder(id)
     local position = ladder and self:FindPosition(id, player)
     if not position then return false, "Player not found on this ladder." end
     local recipient = ladder.players[position]
     local ok, entry = self:RecordAward({
         recipient = recipient, ladderID = id, charge = true,
-        mode = LootLadderDB.settings.pugMode and "pug" or "guild",
+        mode = self.db.settings.pugMode and "pug" or "guild",
         recipientIsGuild = true,
         note = "Manual ladder award; item not specified.",
     })
@@ -149,57 +174,33 @@ function LL:Print(message)
     print("|cffd4af37Loot Ladder|r: " .. tostring(message))
 end
 
-function LL:InitializeDB()
-    LootLadderDB = LootLadderDB or {}
-    local db = LootLadderDB
-    db.settings = db.settings or {}
-    db.settings.pugMode = db.settings.pugMode or false
-    db.settings.launcher = db.settings.launcher or { point = "CENTER", x = 160, y = 90, shown = true }
-    db.history = db.history or {}
-    db.ladders = db.ladders or {}
-    db.ladderOrder = db.ladderOrder or {}
-    db.nextLadderID = db.nextLadderID or 1
-    if not db.namedLaddersMigrated then
-        local keys = {}
-        for tier in pairs(db.tiers or {}) do table.insert(keys, tier) end
-        table.sort(keys)
-        for _, tier in ipairs(keys) do
-            for _, kind in ipairs({"main", "alt"}) do
-                local players = db.tiers[tier][kind] or {}
-                if #players > 0 then
-                    local label = tier:gsub("^Tier%s+(%d+)$", "T%1")
-                    local name = (kind == "main" and "Main Ladder " or "Alt Ladder ") .. label
-                    local ok, id = self:CreateLadder(name)
-                    if not ok then
-                        -- Preserve even unusually long or colliding legacy labels.
-                        local n = db.nextLadderID
-                        repeat
-                            ok, id = self:CreateLadder("Imported " .. kind .. " Ladder " .. n)
-                            n = n + 1
-                        until ok
-                    end
-                    for _, player in ipairs(players) do
-                        table.insert(db.ladders[id].players, player)
-                    end
-                end
-            end
-        end
-        db.namedLaddersMigrated = true
-        -- Legacy tables remain intact as a backup, never used for new lists.
-    end
-    if not self:GetLadder(db.settings.selectedLadder) then
-        db.settings.selectedLadder = db.ladderOrder[1]
-    end
-end
-
 local boot = CreateFrame("Frame")
 boot:RegisterEvent("ADDON_LOADED")
-boot:SetScript("OnEvent", function(_, event, name)
-    if event ~= "ADDON_LOADED" or name ~= addonName then return end
-    LL:InitializeDB()
-    LL:InitializeUI()
-    LL:Print("Loaded. Type /lootladder to open the window.")
-    boot:UnregisterEvent("ADDON_LOADED")
+boot:RegisterEvent("PLAYER_LOGIN")
+boot:RegisterEvent("PLAYER_GUILD_UPDATE")
+boot:RegisterEvent("GUILD_ROSTER_UPDATE")
+-- Older clients may not expose every event.
+pcall(boot.RegisterEvent,boot,"GUILD_RANKS_UPDATE")
+boot:SetScript("OnEvent",function(_,event,name)
+    if event == "ADDON_LOADED" then
+        if name ~= addonName then return end
+        LL:InitializeDB()
+        LL.loggedIn = type(IsLoggedIn) == "function" and IsLoggedIn() or false
+        LL:RefreshGuildContext()
+        LL:InitializeUI()
+        LL:Print("Loaded. Type /lootladder to open the window.")
+        boot:UnregisterEvent("ADDON_LOADED")
+    elseif LootLadderDB and LL.db then
+        if event == "PLAYER_LOGIN" then LL.loggedIn = true end
+        if event == "PLAYER_LOGIN" or event == "PLAYER_GUILD_UPDATE" then
+            if IsInGuild and IsInGuild() then
+                if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster()
+                elseif GuildRoster then GuildRoster() end
+            end
+        end
+        LL:RefreshGuildContext()
+        LL:RefreshUI()
+    end
 end)
 
 SLASH_LOOTLADDER1 = "/lootladder"
@@ -207,9 +208,9 @@ SlashCmdList.LOOTLADDER = function(message)
     message = (message or ""):match("^%s*(.-)%s*$")
     local cmd, rest = message:match("^(%S+)%s*(.*)$")
     if cmd == "pug" then
-        if rest == "on" then LootLadderDB.settings.pugMode = true
-        elseif rest == "off" then LootLadderDB.settings.pugMode = false
-        else LL:Print("Usage: /lootladder pug on|off"); return end
+        if rest ~= "on" and rest ~= "off" then LL:Print("Usage: /lootladder pug on|off"); return end
+        local ok,message = LL:SetPugMode(rest == "on")
+        if not ok then LL:Print(message) end
         LL:RefreshUI()
     elseif cmd == "new" then
         local ok, result = LL:CreateLadder(rest)

@@ -4,7 +4,10 @@ local frame, launcher, tabContent, listContent, listScroll, heading, addButton, 
 local tabs, rows = {}, {}
 local dialog, edit, prompt, errorText, submitButton
 local submitAction
-local lastSelected
+local lastSelected, lastScope
+local newButton, removeButton, permissionButton, status
+local permissionsFrame, permissionsContent, permissionRows, permissionHint
+local inputScope
 
 local function button(parent, label, width, height)
     local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
@@ -18,6 +21,7 @@ local function text(parent, font)
 end
 
 local function openInput(title, hint, action)
+    inputScope = LL:Scope()
     submitAction = action
     prompt:SetText(title)
     edit:SetText("")
@@ -28,6 +32,7 @@ end
 
 local function submitInput()
     if not submitAction then return end
+    if not LL:SameScope(inputScope) then dialog:Hide(); LL:Print("Guild context changed. Try again."); return end
     local ok, message = submitAction(edit:GetText())
     if ok then
         dialog:Hide()
@@ -37,12 +42,126 @@ local function submitInput()
     end
 end
 
+local function showControl(control, allowed)
+    if allowed then control:Show() else control:Hide() end
+end
+
+local permissionColumns = {
+    {key="create",title="Create",center=202},
+    {key="manage",title="Players",center=269},
+    {key="award",title="Award",center=336},
+    {key="freeze",title="Freeze",center=403},
+    {key="delete",title="Delete",center=470},
+}
+
+function LL:RefreshPermissions()
+    if not permissionsFrame or not permissionsFrame:IsShown() then return end
+    if not self:Can("permissions") then permissionsFrame:Hide(); return end
+    local ranks = self:GetGuildRanks()
+    permissionHint:SetText(#ranks > 0 and "Local settings only. Guild-wide changes will sync in a later version."
+        or "Guild ranks not available yet. Open your guild roster and try again.")
+    for i,r in ipairs(ranks) do
+        local row = permissionRows[i]
+        if not row then
+            row = CreateFrame("Frame",nil,permissionsContent)
+            row:SetSize(510,30)
+            row.label = text(row)
+            row.label:SetPoint("LEFT",5,0)
+            row.label:SetWidth(160)
+            row.label:SetJustifyH("LEFT")
+            row.checks = {}
+            for _,col in ipairs(permissionColumns) do
+                local check = CreateFrame("CheckButton",nil,row,"UICheckButtonTemplate")
+                check:SetSize(26,26)
+                check:SetPoint("LEFT",row,"LEFT",col.center-13,0)
+                row.checks[col.key] = check
+            end
+            permissionRows[i] = row
+        end
+        row:ClearAllPoints()
+        row:SetPoint("TOPLEFT",permissionsContent,"TOPLEFT",0,-(i-1)*30)
+        row.label:SetText((r.index+1) .. ". " .. r.name)
+        local allowed = self:GetRankPermissions(r.index,r.name)
+        local index,name,scope = r.index,r.name,self:Scope()
+        for _,col in ipairs(permissionColumns) do
+            local key = col.key
+            local check = row.checks[key]
+            check:SetChecked(allowed[key] == true)
+            check:SetEnabled(index ~= 0)
+            check:SetScript("OnClick",function(b)
+                local ok, message = LL:SetRankPermission(scope,index,name,key,not not b:GetChecked())
+                if not ok then LL:Print(message) end
+                LL:RefreshPermissions()
+            end)
+        end
+        row:Show()
+    end
+    for i=#ranks+1,#permissionRows do permissionRows[i]:Hide() end
+    permissionsContent:SetHeight(math.max(30,#ranks*30))
+end
+
+local function initializePermissions()
+    permissionsFrame = CreateFrame("Frame","LootLadderPermissionsFrame",frame,"BackdropTemplate")
+    permissionsFrame:SetSize(550,415)
+    permissionsFrame:SetPoint("CENTER")
+    permissionsFrame:SetFrameStrata("FULLSCREEN_DIALOG")
+    permissionsFrame:EnableMouse(true)
+    permissionsFrame:SetBackdrop({bgFile="Interface\\DialogFrame\\UI-DialogBox-Background",edgeFile="Interface\\Tooltips\\UI-Tooltip-Border",edgeSize=16,insets={left=4,right=4,top=4,bottom=4}})
+    permissionsFrame:Hide()
+    local title = text(permissionsFrame,"GameFontNormalLarge")
+    title:SetPoint("TOP",0,-16)
+    title:SetText("Guild Rank Permissions")
+    local close = CreateFrame("Button",nil,permissionsFrame,"UIPanelCloseButton")
+    close:SetPoint("TOPRIGHT",-3,-3)
+    permissionHint = text(permissionsFrame,"GameFontHighlightSmall")
+    permissionHint:SetPoint("TOP",0,-42)
+    permissionHint:SetWidth(500)
+    permissionHint:SetText("Local settings only.")
+    local rankLabel = text(permissionsFrame,"GameFontNormalSmall")
+    rankLabel:SetPoint("TOPLEFT",20,-85)
+    rankLabel:SetText("Guild rank")
+    for _,col in ipairs(permissionColumns) do
+        local label = text(permissionsFrame,"GameFontNormalSmall")
+        label:SetPoint("TOPLEFT",permissionsFrame,"TOPLEFT",15+col.center-32,-85)
+        label:SetWidth(64)
+        label:SetJustifyH("CENTER")
+        label:SetText(col.title)
+    end
+    local scroll = CreateFrame("ScrollFrame",nil,permissionsFrame,"UIPanelScrollFrameTemplate")
+    scroll:SetPoint("TOPLEFT",15,-105)
+    scroll:SetPoint("BOTTOMRIGHT",-30,40)
+    permissionsContent = CreateFrame("Frame",nil,scroll)
+    permissionsContent:SetSize(505,30)
+    scroll:SetScrollChild(permissionsContent)
+    permissionRows = {}
+    local note = text(permissionsFrame,"GameFontHighlightSmall")
+    note:SetPoint("BOTTOM",0,15)
+    note:SetText("Players = add/remove. GM access is always enabled.")
+end
+
 function LL:RefreshUI()
     if not frame or not LootLadderDB then return end
-    local db = LootLadderDB
+    local db = self.db
+    if not db then return end
+    local ctx = self.context
+    local scope = self:Scope()
+    if lastScope ~= scope then
+        if dialog and dialog:IsShown() then dialog:Hide() end
+        if permissionsFrame and permissionsFrame:IsShown() then permissionsFrame:Hide() end
+        lastSelected = nil
+    end
+    lastScope = scope
+    local access = self:HasEditAccess() and "Editor" or "Read only"
+    status:SetText(ctx and ((ctx.personal and "Personal mode" or (ctx.guild .. " | " .. ctx.rank)) .. " | " .. access .. " | Local only") or "Waiting for guild/rank data...")
+    showControl(newButton,self:Can("create"))
+    showControl(removeButton,self:Can("delete"))
+    showControl(permissionButton,self:Can("permissions"))
+    showControl(mode,self:Can("award"))
+    showControl(addButton,self:Can("manage"))
     local selected = db.settings.selectedLadder
     local ladder = self:GetLadder(selected)
     mode:SetText(db.settings.pugMode and "PUG Mode: ON" or "PUG Mode: OFF")
+    removeButton:SetEnabled(ladder ~= nil)
     for i, id in ipairs(db.ladderOrder) do
         local item = db.ladders[id]
         local tab = tabs[i]
@@ -67,7 +186,8 @@ function LL:RefreshUI()
     end
     for i = #db.ladderOrder + 1, #tabs do tabs[i]:Hide() end
     tabContent:SetHeight(math.max(30, math.ceil(#db.ladderOrder/3)*28))
-    heading:SetText(ladder and (ladder.name .. " (" .. #ladder.players .. " players)") or "Create a new ladder to get started.")
+    heading:SetText(ladder and (ladder.name .. " (" .. #ladder.players .. " players)") or
+        (self:Can("create") and "Create a new ladder to get started." or "No local ladders. Guild sync is not available yet."))
     addButton:SetEnabled(ladder ~= nil)
     local players = ladder and ladder.players or {}
     for i, name in ipairs(players) do
@@ -89,21 +209,26 @@ function LL:RefreshUI()
         end
         row:ClearAllPoints()
         row:SetPoint("TOPLEFT", listContent, "TOPLEFT", 0, -(i-1)*28)
-        row.label:SetText(i .. ".  " .. name)
         local frozen = self:IsFrozen(selected, name)
+        row.label:SetText(i .. ".  " .. name .. (frozen and " (Frozen)" or ""))
+        showControl(row.award,self:Can("award"))
+        showControl(row.freeze,self:Can("freeze"))
+        showControl(row.remove,self:Can("manage"))
         row.freeze:SetText(frozen and "Unfreeze" or "Freeze")
         row.label:SetTextColor(frozen and 0.45 or 1, frozen and 0.8 or 1, 1)
-        row.award:SetEnabled(not frozen)
+        row.award:SetEnabled(not frozen and self:Can("award"))
         row.freeze:SetScript("OnClick", function()
-            LL:ToggleFreeze(selected, name)
+            if not LL:SameScope(scope) then return end
+            local ok,message = LL:ToggleFreeze(selected, name)
+            if not ok then LL:Print(message or "Unable to change freeze.") end
             LL:RefreshUI()
         end)
         row.award:SetScript("OnClick", function()
-            StaticPopup_Show("LOOTLADDER_AWARD_PLAYER", name, ladder.name, {id=selected, name=name})
+            StaticPopup_Show("LOOTLADDER_AWARD_PLAYER", name, ladder.name, {id=selected, name=name, scope=scope})
         end)
         row.remove:SetScript("OnClick", function()
             local targetID, targetName = selected, name
-            StaticPopup_Show("LOOTLADDER_REMOVE_PLAYER", targetName, ladder.name, {id=targetID, name=targetName})
+            StaticPopup_Show("LOOTLADDER_REMOVE_PLAYER", targetName, ladder.name, {id=targetID, name=targetName, scope=scope})
         end)
         row:Show()
     end
@@ -111,12 +236,13 @@ function LL:RefreshUI()
     listContent:SetHeight(math.max(30, #players*28))
     if lastSelected ~= selected then listScroll:SetVerticalScroll(0) end
     lastSelected = selected
+    self:RefreshPermissions()
 end
 
 function LL:ToggleUI()
     if not frame then return end
     if frame:IsShown() then frame:Hide()
-    else self:RefreshUI(); frame:Show() end
+    else self:RefreshGuildContext(); self:RefreshUI(); frame:Show() end
 end
 
 function LL:UpdateLauncher()
@@ -145,37 +271,61 @@ function LL:InitializeUI()
     local close = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
     close:SetPoint("TOPRIGHT", -3, -3)
 
-    local newButton = button(frame, "+ New Ladder", 135, 26)
+    newButton = button(frame, "+ New Ladder", 120, 26)
     newButton:SetPoint("TOPLEFT", 20, -46)
     newButton:SetScript("OnClick", function()
+        if not LL:Can("create") then return end
         openInput("Create New Ladder", "Example: Main Ladder T1", function(value)
             return LL:CreateLadder(value)
         end)
     end)
 
+    removeButton = button(frame,"Remove Ladder",125,26)
+    removeButton:SetPoint("LEFT",newButton,"RIGHT",5,0)
+    removeButton:SetScript("OnClick",function()
+        if not LL:Can("delete") then return end
+        local id = LL.db.settings.selectedLadder
+        local ladder = LL:GetLadder(id)
+        if ladder then StaticPopup_Show("LOOTLADDER_REMOVE_LADDER",ladder.name,nil,{id=id,scope=LL:Scope()}) end
+    end)
+
+    permissionButton = button(frame,"Permissions",110,26)
+    permissionButton:SetPoint("LEFT",removeButton,"RIGHT",5,0)
+    permissionButton:SetScript("OnClick",function()
+        if not LL:Can("permissions") then return end
+        permissionsFrame:Show()
+        LL:RefreshPermissions()
+    end)
+
     mode = button(frame, "PUG Mode: OFF", 140, 26)
     mode:SetPoint("TOPRIGHT", -20, -46)
     mode:SetScript("OnClick", function()
-        LootLadderDB.settings.pugMode = not LootLadderDB.settings.pugMode
+        local ok,message = LL:SetPugMode(not LL.db.settings.pugMode)
+        if not ok then LL:Print(message) end
         LL:RefreshUI()
     end)
 
+    status = text(frame,"GameFontHighlightSmall")
+    status:SetPoint("TOPLEFT",20,-78)
+    status:SetWidth(530)
+    status:SetJustifyH("LEFT")
     local tabScroll = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
-    tabScroll:SetPoint("TOPLEFT", 20, -82)
+    tabScroll:SetPoint("TOPLEFT", 20, -101)
     tabScroll:SetSize(500, 86)
     tabContent = CreateFrame("Frame", nil, tabScroll)
     tabContent:SetSize(500, 86)
     tabScroll:SetScrollChild(tabContent)
 
     heading = text(frame, "GameFontNormal")
-    heading:SetPoint("TOPLEFT", 20, -184)
+    heading:SetPoint("TOPLEFT", 20, -202)
     heading:SetWidth(375)
     heading:SetJustifyH("LEFT")
 
     addButton = button(frame, "+ Add Player", 130, 26)
-    addButton:SetPoint("TOPRIGHT", -20, -177)
+    addButton:SetPoint("TOPRIGHT", -20, -196)
     addButton:SetScript("OnClick", function()
-        local id = LootLadderDB.settings.selectedLadder
+        if not LL:Can("manage") then return end
+        local id = LL.db.settings.selectedLadder
         if not id then return end
         openInput("Add Player", "Enter the character name.", function(value)
             return LL:AddPlayer(id, value)
@@ -183,7 +333,7 @@ function LL:InitializeUI()
     end)
 
     listScroll = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
-    listScroll:SetPoint("TOPLEFT", 20, -218)
+    listScroll:SetPoint("TOPLEFT", 20, -236)
     listScroll:SetPoint("BOTTOMRIGHT", -48, 22)
     listContent = CreateFrame("Frame", nil, listScroll)
     listContent:SetSize(495, 30)
@@ -216,13 +366,32 @@ function LL:InitializeUI()
     cancel:SetScript("OnClick", function() dialog:Hide() end)
     dialog:SetScript("OnHide", function() edit:ClearFocus(); submitAction = nil end)
 
+    initializePermissions()
+    frame:SetScript("OnHide",function()
+        dialog:Hide()
+        permissionsFrame:Hide()
+    end)
+
+    StaticPopupDialogs["LOOTLADDER_REMOVE_LADDER"] = {
+        text = "Permanently remove %s and its player list? Previous award history will be kept.",
+        button1 = "Remove Ladder", button2 = "Cancel",
+        OnAccept = function(self,data)
+            data = data or self.data
+            if not data or not LL:SameScope(data.scope) then return end
+            local ok,message = LL:RemoveLadder(data.id)
+            LL:Print(message)
+            LL:RefreshUI()
+        end,
+        timeout=0,whileDead=true,hideOnEscape=true,preferredIndex=3,
+    }
+
     StaticPopupDialogs["LOOTLADDER_AWARD_PLAYER"] = {
         text = "Award loot to %s and move them to the lowest unfrozen position in %s?",
         button1 = "Award Loot",
         button2 = "Cancel",
         OnAccept = function(self, data)
             data = data or self.data
-            if not data or not data.id then return end
+            if not data or not data.id or not LL:SameScope(data.scope) then return end
             local ok, message = LL:AwardPlayer(data.id, data.name)
             LL:Print(ok and (data.name .. " moved to the lowest unfrozen position.") or message)
             LL:RefreshUI()
@@ -236,7 +405,7 @@ function LL:InitializeUI()
         button2 = "Cancel",
         OnAccept = function(self, data)
             data = data or self.data
-            if data then
+            if data and LL:SameScope(data.scope) then
                 local ok, message = LL:RemovePlayer(data.id, data.name)
                 if not ok then LL:Print(message) end
                 LL:RefreshUI()

@@ -1,0 +1,177 @@
+-- Standalone regression suite: mock WoW API; run from repo root with lua.
+local guild, rank, rankIndex = "Latch Key Kids","GM",0
+local guilded = true
+local ranks = {"GM","Raid Leaders","Raid Marshals","Lootmaster","Loot Marshals","Officers","Class Mentors","Honored Members","Veterans","Members"}
+local frames, popup = {},nil
+local methods = {}
+local function noop() end
+function methods:SetText(v) self.value=v end
+function methods:GetText() return self.value or "" end
+function methods:SetScript(event,callback) self.scripts[event]=callback end
+function methods:SetEnabled(v) self.enabled=v end
+function methods:SetChecked(v) self.checked=v end
+function methods:GetChecked() return self.checked end
+function methods:Show() self.shown=true end
+function methods:Hide()
+    self.shown=false
+    if self.scripts.OnHide then self.scripts.OnHide(self) end
+end
+function methods:IsShown() return self.shown end
+function methods:GetFontString() return self.font end
+function methods:CreateFontString() return CreateFrame("FontString") end
+function methods:CreateTexture() return CreateFrame("Texture") end
+function methods:SetPoint(...) self.point={...} end
+function methods:SetWidth(v) self.width=v end
+function methods:SetTextColor(...) self.color={...} end
+function CreateFrame(kind,name,parent,template)
+    local o=setmetatable({kind=kind,name=name,parent=parent,scripts={},shown=true,enabled=true},
+        {__index=function(t,k) return methods[k] or noop end})
+    -- Explicit nil GetFontString result in tests, no mock font layout.
+    if kind=="Button" then o.font=false end
+    frames[#frames+1]=o
+    if name then _G[name]=o end
+    return o
+end
+UIParent=CreateFrame("Frame")
+SlashCmdList={}
+StaticPopupDialogs={}
+function StaticPopup_Show(key,one,two,data) popup={key=key,data=data,one=one,two=two} end
+function IsLoggedIn() return true end
+function IsInGuild() return guilded end
+function GetGuildInfo() return guild,rank,rankIndex end
+function GetRealmName() return "Test Realm" end
+function UnitFactionGroup() return "Horde" end
+function UnitName() return "Lyteblight" end
+function GuildControlGetNumRanks() return #ranks end
+function GuildControlGetRankName(i) return ranks[i] end
+function time() return 12345 end
+local LL={}
+assert(loadfile("LootLadder/Access.lua"))("LootLadder",LL)
+assert(loadfile("LootLadder/Core.lua"))("LootLadder",LL)
+assert(loadfile("LootLadder/UI.lua"))("LootLadder",LL)
+LootLadderDB={settings={selectedLadder="1",launcher={shown=true,point="CENTER",x=10,y=20}},
+    ladders={["1"]={name="Main Ladder T1",players={"A","B","C","D","E"},frozen={c=true}}},
+    ladderOrder={"1"},nextLadderID=2,history={{recipient="OldWinner"}}}
+LL.loggedIn=true
+LL:InitializeDB()
+LL:RefreshGuildContext()
+LL:InitializeUI()
+local firstScope=LL:Scope()
+local function seq(id,expected)
+    assert(table.concat(LL:GetLadder(id).players,",")==expected, "Unexpected ladder order")
+end
+local function identity(g,r,i)
+    guild,rank,rankIndex=g,r,i
+    LL:RefreshGuildContext()
+    LL:RefreshUI()
+end
+local function findButton(label)
+    for _,f in ipairs(frames) do
+        if f.kind=="Button" and f.value==label and f.shown then return f end
+    end
+end
+local function click(label)
+    local b=assert(findButton(label),"Missing button: "..label)
+    assert(b.enabled,"Disabled button: "..label)
+    b.scripts.OnClick(b)
+end
+local function accept()
+    local p=assert(popup)
+    popup=nil
+    StaticPopupDialogs[p.key].OnAccept({},p.data)
+end
+assert(LL:Can("permissions") and LL:Can("delete"))
+assert(LL:IsFrozen("1","C"))
+seq("1","A,B,C,D,E")
+click("Award Loot")
+accept()
+seq("1","B,D,C,E,A")
+assert(LL.db.history[2].positionBefore==1 and LL.db.history[2].positionAfter==5)
+assert(LootLadderDB.ladders["1"].players[1]=="A","Legacy backup mutated")
+assert(not LL:AwardPlayer("1","C"))
+assert(LL:ToggleFreeze("1","E"))
+assert(LL:AwardPlayer("1","B"))
+seq("1","D,A,C,E,B")
+-- Freeze the final slot; winner lands in the lowest free slot.
+assert(LL:ToggleFreeze("1","B"))
+assert(LL:AwardPlayer("1","D"))
+seq("1","A,D,C,E,B")
+local ok,second=LL:CreateLadder("Alt Ladder T1")
+assert(ok and LL:AddPlayer(second,"Alt"))
+assert(LL:SelectLadder(second))
+LL:RefreshUI()
+click("Remove Ladder")
+assert(LL:GetLadder(second))
+accept()
+assert(not LL:GetLadder(second) and LL.db.settings.selectedLadder=="1")
+assert(#LL.db.history==4)
+-- Rank permissions and UI: default member is read only.
+identity("Latch Key Kids","Members",9)
+assert(not LL:Can("create") and not LL:Can("award") and not LL:Can("delete"))
+assert(not LL:CreateLadder("Denied"))
+assert(not LL:AddPlayer("1","Denied"))
+assert(not LL:RemovePlayer("1","A"))
+assert(not LL:AwardPlayer("1","A"))
+assert(not LL:MoveToBottom("1","A"))
+assert(not LL:ToggleFreeze("1","C"))
+assert(not LL:RemoveLadder("1"))
+assert(not LL:SetPugMode(true))
+SlashCmdList.LOOTLADDER("new Denied")
+SlashCmdList.LOOTLADDER("add Denied")
+SlashCmdList.LOOTLADDER("pug on")
+assert(#LL.db.ladderOrder==1 and #LL:GetLadder("1").players==5 and not LL.db.settings.pugMode)
+assert(not findButton("+ New Ladder") and not findButton("Award Loot") and not findButton("Remove Ladder"))
+-- Default roles and GM-only edit controls.
+identity("Latch Key Kids","Raid Leaders",1)
+assert(LL:Can("create") and LL:Can("manage") and LL:Can("award") and not LL:Can("delete"))
+identity("Latch Key Kids","Lootmaster",3)
+assert(LL:Can("create") and not LL:Can("permissions"))
+identity("Latch Key Kids","Raid Marshals",2)
+assert(LL:Can("award") and LL:Can("freeze") and not LL:Can("manage"))
+identity("Latch Key Kids","Loot Marshals",4)
+assert(LL:Can("award") and not LL:Can("create"))
+identity("Latch Key Kids","GM",0)
+click("Permissions")
+assert(LootLadderPermissionsFrame:IsShown())
+assert(LL:SetRankPermission(firstScope,9,"Members","freeze",true))
+assert(not LL:SetRankPermission(firstScope,0,"GM","delete",false))
+assert(not LL:SetRankPermission(firstScope,9,"WRONG","award",true))
+identity("Latch Key Kids","Members",9)
+assert(LL:Can("freeze") and not LL:Can("award"))
+assert(not LootLadderPermissionsFrame:IsShown())
+assert(not LL:SetRankPermission(firstScope,9,"Members","award",true))
+-- Revocation between popup click and confirmation must deny mutation.
+identity("Latch Key Kids","GM",0)
+LL:RefreshUI()
+click("Remove Ladder")
+rank,rankIndex="Members",9
+accept()
+assert(LL:GetLadder("1"))
+-- Guild switch: a pending prior-scope popup cannot affect the new guild.
+identity("Latch Key Kids","GM",0)
+click("Remove Ladder")
+identity("Another Guild","GM",0)
+assert(#LL.db.ladderOrder==0)
+local ok,other=LL:CreateLadder("Other")
+assert(ok and other=="1")
+accept()
+assert(LL:GetLadder(other))
+identity("Another Guild","Officer",1)
+assert(not LL:Can("award"))
+identity("Latch Key Kids","GM",0)
+assert(LL:Scope()==firstScope and LL:GetLadder("1").name=="Main Ladder T1")
+assert(LL:IsFrozen("1","C"))
+-- Missing guild info fails closed instead of holding stale rank.
+guild,rank,rankIndex=nil,nil,nil
+LL:RefreshGuildContext()
+LL:RefreshUI()
+assert(not LL:Can("create") and #LL.db.ladderOrder==0)
+guilded=false
+LL:RefreshGuildContext()
+assert(LL:Can("create") and not LL:Can("permissions"))
+assert(#LL.db.ladderOrder==0)
+assert(LL:CreateLadder("Personal"))
+guilded=true
+identity("Latch Key Kids","GM",0)
+assert(#LL.db.ladderOrder==1 and #LootLadderDB.ladderOrder==1)
+print("PASS: migration, freeze rotation, awards, deletion, rank access, slash guards, permission overrides, stale popup, scope isolation.")

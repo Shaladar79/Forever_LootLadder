@@ -1,0 +1,188 @@
+-- Guild identity, scoped storage and local rank permissions.
+local addonName, LL = ...
+local permissions = {"create", "manage", "award", "freeze", "delete"}
+LL.permissionKeys = permissions
+
+local function copy(value)
+    if type(value) ~= "table" then return value end
+    local result = {}
+    for k,v in pairs(value) do result[k] = copy(v) end
+    return result
+end
+
+local function empty()
+    return {settings={pugMode=false}, ladders={}, ladderOrder={}, nextLadderID=1,
+        history={}, permissions={}}
+end
+
+local function scopeKey(kind, realm, faction, name)
+    return kind .. ":" .. realm:lower() .. ":" .. faction:lower() .. ":" .. name:lower()
+end
+
+local function identity()
+    if not LL.loggedIn or type(IsInGuild) ~= "function" or type(GetGuildInfo) ~= "function" then return nil end
+    local realm = GetRealmName and GetRealmName()
+    local faction = UnitFactionGroup and UnitFactionGroup("player")
+    if type(realm) ~= "string" or realm == "" or type(faction) ~= "string" or faction == "" then return nil end
+    local name, rank, index, guildRealm = GetGuildInfo("player")
+    local guilded = IsInGuild()
+    if type(name) == "string" and name ~= "" then
+        if not guilded then return nil end
+        if type(index) ~= "number" or index < 0 or type(rank) ~= "string" or rank == "" then return nil end
+        if type(guildRealm) == "string" and guildRealm ~= "" then realm = guildRealm end
+        return {key=scopeKey("guild",realm,faction,name), guild=name, rank=rank,index=index}
+    end
+    if guilded then return nil end
+    -- A guild API may be unavailable immediately after login. Never expose a guild
+    -- scope in this case; a solo sandbox uses a distinct character-specific key.
+    local character = UnitName and UnitName("player")
+    if type(character) ~= "string" or character == "" then return nil end
+    return {key=scopeKey("personal",realm,faction,character), personal=true, rank="Personal"}
+end
+
+local function defaults(ctx,index,rank)
+    local result = {}
+    if index == 0 or ctx.personal then
+        for _,p in ipairs(permissions) do result[p] = true end
+    elseif ctx.guild and ctx.guild:lower() == "latch key kids" then
+        local r = rank:lower()
+        if r == "raid leader" or r == "raid leaders" or r == "lootmaster" then
+            result.create, result.manage, result.award, result.freeze = true,true,true,true
+        elseif r == "raid marshal" or r == "raid marshals" or r == "loot marshal" or r == "loot marshals" then
+            result.award, result.freeze = true,true
+        end
+    end
+    return result
+end
+
+local function rankKey(index, rank)
+    return tostring(index) .. ":" .. rank
+end
+
+function LL:GetRankPermissions(index, rank)
+    if not self.context or type(index) ~= "number" or type(rank) ~= "string" then return {} end
+    if index == 0 then return defaults(self.context,index,rank) end
+    return self.db.permissions[rankKey(index,rank)] or defaults(self.context,index,rank)
+end
+
+function LL:Can(action)
+    -- Recheck live identity on every mutating entry point, not just when drawing.
+    local now = identity()
+    if not now or not self.context or now.key ~= self.context.key then return false end
+    if action == "permissions" then return not now.personal and now.index == 0 end
+    if now.personal or now.index == 0 then return true end
+    return self:GetRankPermissions(now.index,now.rank)[action] == true
+end
+
+function LL:HasEditAccess()
+    for _,p in ipairs(permissions) do if self:Can(p) then return true end end
+    return false
+end
+
+function LL:GetGuildRanks()
+    local result = {}
+    if not self:Can("permissions") then return result end
+    if type(GuildControlGetNumRanks) ~= "function" or type(GuildControlGetRankName) ~= "function" then return result end
+    local count = GuildControlGetNumRanks()
+    if type(count) ~= "number" then return result end
+    for i=1,count do
+        local name = GuildControlGetRankName(i)
+        if type(name) == "string" and name ~= "" then result[#result+1] = {index=i-1,name=name} end
+    end
+    return result
+end
+
+function LL:SetRankPermission(scope,index,rank,action,enabled)
+    if not self:Can("permissions") or scope ~= self.context.key then return false,"Guild master only." end
+    if index == 0 then return false,"Guild master access cannot be changed." end
+    local valid = false
+    for _,p in ipairs(permissions) do if p == action then valid = true end end
+    if not valid then return false,"Invalid permission." end
+    local found = false
+    for _,r in ipairs(self:GetGuildRanks()) do if r.index == index and r.name == rank then found = true end end
+    if not found then return false,"Guild ranks changed; reopen permissions." end
+    local current = copy(self:GetRankPermissions(index,rank))
+    current[action] = enabled == true
+    self.db.permissions[rankKey(index,rank)] = current
+    return true
+end
+
+function LL:SameScope(key)
+    local now = identity()
+    return now ~= nil and self.context ~= nil and key == self.context.key and key == now.key
+end
+
+function LL:Scope()
+    return self.context and self.context.key
+end
+
+-- Preserve v0.2.x data verbatim at the root. Only the first confirmed GM
+-- guild can adopt a copy of the old data; never show old lists in other guilds.
+local function importLegacy(root,db)
+    if type(root.ladders) == "table" and type(root.ladderOrder) == "table" then
+        db.ladders = copy(root.ladders)
+        db.ladderOrder = copy(root.ladderOrder)
+        db.nextLadderID = math.max(1,tonumber(root.nextLadderID) or 1)
+        for id in pairs(db.ladders) do
+            db.nextLadderID = math.max(db.nextLadderID,(tonumber(id) or 0)+1)
+        end
+        db.settings.selectedLadder = root.settings and root.settings.selectedLadder
+    elseif type(root.tiers) == "table" then
+        local keys = {}
+        for tier in pairs(root.tiers) do keys[#keys+1] = tier end
+        table.sort(keys)
+        for _,tier in ipairs(keys) do
+            for _,kind in ipairs({"main","alt"}) do
+                local players = root.tiers[tier][kind] or {}
+                if #players > 0 then
+                    local id = tostring(db.nextLadderID)
+                    db.nextLadderID = db.nextLadderID + 1
+                    local name = (kind == "main" and "Main Ladder " or "Alt Ladder ") .. tier:gsub("^Tier%s+(%d+)$","T%1")
+                    db.ladders[id] = {name=name,players=copy(players)}
+                    db.ladderOrder[#db.ladderOrder+1] = id
+                end
+            end
+        end
+    end
+    db.history = copy(root.history or {})
+    db.settings.pugMode = root.settings and root.settings.pugMode == true or false
+    if not db.ladders[db.settings.selectedLadder] then db.settings.selectedLadder = db.ladderOrder[1] end
+end
+
+function LL:InitializeDB()
+    LootLadderDB = LootLadderDB or {}
+    local root = LootLadderDB
+    root.settings = root.settings or {}
+    root.settings.launcher = root.settings.launcher or {point="CENTER",x=160,y=90,shown=true}
+    root.scopes = root.scopes or {}
+    self.db = empty()
+end
+
+function LL:RefreshGuildContext()
+    local ctx = identity()
+    self.context = ctx
+    if not ctx then
+        self.db = empty()
+        return
+    end
+    local root = LootLadderDB
+    local db = root.scopes[ctx.key]
+    if not db then
+        db = empty()
+        root.scopes[ctx.key] = db
+    end
+    db.permissions = db.permissions or {}
+    self.db = db
+    if ctx.index == 0 and not root.legacyImportedTo and #db.ladderOrder == 0 and #db.history == 0
+        and (root.ladders or root.tiers or root.history) then
+        importLegacy(root,db)
+        root.legacyImportedTo = ctx.key
+        self:Print("Previous local ladders copied into " .. ctx.guild .. ". Original backup retained.")
+    end
+end
+
+function LL:SetPugMode(enabled)
+    if not self:Can("award") then return false,"You do not have permission to change PUG mode." end
+    self.db.settings.pugMode = enabled == true
+    return true
+end
