@@ -184,6 +184,7 @@ function LL:RefreshGuildContext()
     self.context = ctx
     if not ctx then
         self.db = empty()
+        if self.sync then self.sync:context() end
         return
     end
     local root = LootLadderDB
@@ -200,6 +201,7 @@ function LL:RefreshGuildContext()
         root.legacyImportedTo = ctx.key
         self:Print("Previous local ladders copied into " .. ctx.guild .. ". Original backup retained.")
     end
+    if self.sync then self.sync:context() end
 end
 
 function LL:SetPugMode(enabled)

@@ -1,7 +1,7 @@
 -- Loot Ladder: named, ordered player lists.
 local addonName, LL = ...
 _G.LootLadder = LL
-LL.version = "0.3.1-alpha"
+LL.version = "0.4.0-alpha"
 
 local function clean(value)
     if type(value) ~= "string" then return nil end
@@ -150,7 +150,7 @@ function LL:RecordAward(data)
 end
 
 -- Manual award: logs a priority change without claiming an item was transferred.
-function LL:AwardPlayer(id, player)
+function LL:AwardPlayer(id, player, awardMode)
     if not self:Can("award") then return false, "You do not have permission for this action." end
     local ladder = id and self:GetLadder(id)
     local position = ladder and self:FindPosition(id, player)
@@ -158,7 +158,7 @@ function LL:AwardPlayer(id, player)
     local recipient = ladder.players[position]
     local ok, entry = self:RecordAward({
         recipient = recipient, ladderID = id, charge = true,
-        mode = self.db.settings.pugMode and "pug" or "guild",
+        mode = awardMode or (self.db.settings.pugMode and "pug" or "guild"),
         recipientIsGuild = true,
         note = "Manual ladder award; item not specified.",
     })
@@ -219,6 +219,7 @@ boot:SetScript("OnEvent",function(_,event,name)
         LL.loggedIn = type(IsLoggedIn) == "function" and IsLoggedIn() or false
         LL:RefreshGuildContext()
         LL:InitializeUI()
+        if LL.InitializeSync then LL:InitializeSync();LL:RefreshUI() end
         LL:Print("Loaded. Type /lootladder to open the window.")
         boot:UnregisterEvent("ADDON_LOADED")
     elseif LootLadderDB and LL.db then
@@ -241,8 +242,8 @@ SlashCmdList.LOOTLADDER = function(message)
         if not ok then LL:Print(message) end
         LL:RefreshUI()
     elseif cmd == "new" then
-        local ok, result = LL:CreateLadder(rest)
-        if not ok then LL:Print(result) end
+        local ok, result, pending = LL:CreateLadder(rest)
+        if not ok or pending then LL:Print(result) end
         LL:RefreshUI()
     elseif cmd == "add" then
         local ok, result = LL:AddPlayer(nil, rest)
@@ -252,11 +253,14 @@ SlashCmdList.LOOTLADDER = function(message)
         local launcher = LootLadderDB.settings.launcher
         launcher.shown = not launcher.shown
         LL:UpdateLauncher()
+    elseif cmd == "sync" and LL.SyncNow then
+        LL:SyncNow()
     elseif cmd == "debug" then
         LL:RetryGuildData()
         LL:DebugGuildData()
+        if LL.SyncStatus then LL:Print(LL:SyncStatus()) end
     elseif cmd == "help" then
-        LL:Print("/lootladder | new NAME | add CHARACTER | pug on|off | launcher | debug")
+        LL:Print("/lootladder | new NAME | add CHARACTER | pug on|off | launcher | sync | debug")
     else
         LL:ToggleUI()
     end

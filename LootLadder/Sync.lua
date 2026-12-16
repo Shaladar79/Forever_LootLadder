@@ -1,0 +1,634 @@
+-- Guild-only synchronization, protocol 1. The actual guild master is the sole
+-- writer. Remote edits are requests carrying the revision the officer viewed.
+local addonName, LL = ...
+local PREFIX, VERSION = "LootLadder04", "1"
+local CHUNK, MAX_BYTES, MAX_PARTS = 180, 240000, 1400
+local MAX_QUEUE, MAX_INCOMING = 2400, 32
+local unpack = unpack or table.unpack
+local function clock() return GetTime and GetTime() or time() end
+local function integer(v, low, high)
+    return type(v)=="number" and v==math.floor(v) and v>=low and v<=high
+end
+local function copy(v)
+    if type(v)~="table" then return v end
+    local t={} for k,x in pairs(v) do t[k]=copy(x) end return t
+end
+local function safe(v) return not issecretvalue or not issecretvalue(v) end
+local function stringOK(v,n)
+    return type(v)=="string" and #v>0 and #v<=n and not v:find("[%c|]")
+end
+local function keyName(s) return type(s)=="string" and s:lower() or "" end
+local function sameName(a,b)
+    a,b=keyName(a),keyName(b)
+    if a=="" or b=="" then return false end
+    if a==b then return true end
+    -- Forever can omit a realm suffix. Use a bare name only when one side
+    -- actually lacks a suffix; roster lookup below rejects ambiguous matches.
+    if a:find("-",1,true) and b:find("-",1,true) then return false end
+    return a:match("^[^-]+")==b:match("^[^-]+")
+end
+
+-- Deterministic length-prefixed, printable wire format. No Lua evaluation,
+-- deserializing functions or arbitrary keys into SavedVariables.
+local function encode(value)
+    local out={}
+    local function add(v,d)
+        assert(d<=10,"Depth")
+        local typ=type(v)
+        if typ=="string" then
+            local s=v:gsub("[^%w ._%-]",function(c) return string.format("%%%02X",c:byte()) end)
+            out[#out+1]="s"..#s..":"..s
+        elseif typ=="number" then
+            assert(v==v and math.abs(v)<1e15,"Number")
+            out[#out+1]="n"..tostring(v)..";"
+        elseif typ=="boolean" then out[#out+1]=v and "t" or "f"
+        elseif typ=="table" then
+            local keys={}
+            for k in pairs(v) do
+                assert(type(k)=="number" or type(k)=="string","Key")
+                keys[#keys+1]=k
+            end
+            table.sort(keys,function(a,b)
+                if type(a)==type(b) then return a<b end
+                return type(a)<type(b)
+            end)
+            out[#out+1]="m"..#keys..":"
+            for _,k in ipairs(keys) do add(k,d+1); add(v[k],d+1) end
+        else error("Unsupported value") end
+    end
+    add(value,0)
+    return table.concat(out)
+end
+local function decode(s)
+    if type(s)~="string" or #s>MAX_BYTES then return nil end
+    local pos, nodes=1,0
+    local function read(d)
+        nodes=nodes+1
+        assert(d<=10 and nodes<=100000 and pos<=#s,"Bounds")
+        local tag=s:sub(pos,pos);pos=pos+1
+        if tag=="t" then return true elseif tag=="f" then return false end
+        if tag=="n" then
+            local stop=assert(s:find(";",pos,true)); assert(stop-pos<=24)
+            local x=assert(tonumber(s:sub(pos,stop-1)));assert(x==x and math.abs(x)<1e15)
+            pos=stop+1;return x
+        end
+        assert(tag=="s" or tag=="m")
+        local stop=assert(s:find(":",pos,true)); assert(stop-pos<=7)
+        local count=assert(tonumber(s:sub(pos,stop-1)))
+        assert(integer(count,0,MAX_BYTES));pos=stop+1
+        if tag=="s" then
+            assert(pos+count-1<=#s)
+            local x=s:sub(pos,pos+count-1);pos=pos+count
+            return (x:gsub("%%(%x%x)",function(h) return string.char(tonumber(h,16)) end))
+        end
+        assert(count<=50000)
+        local t={}
+        for i=1,count do
+            local k=read(d+1);assert(type(k)=="string" or type(k)=="number")
+            assert(t[k]==nil);t[k]=read(d+1)
+        end
+        return t
+    end
+    local ok,value=pcall(read,0)
+    if ok and pos==#s+1 then return value end
+end
+local function digest(s)
+    local a,b=1,0
+    for i=1,#s do a=(a+s:byte(i))%65521; b=(b+a)%65521 end
+    return tostring(b*65536+a)
+end
+
+local function revision(db) return integer(db.syncRevision,0,2147483646) and db.syncRevision or 0 end
+local function state(db)
+    return {ladders=db.ladders,order=db.ladderOrder,nextID=db.nextLadderID,
+        history=db.history,permissions=db.permissions}
+end
+local function dense(t,max)
+    if type(t)~="table" or #t>max then return false end
+    for k in pairs(t) do if not integer(k,1,#t) then return false end end
+    return true
+end
+local function validLadder(l)
+    if type(l)~="table" or not stringOK(l.name,60) or not dense(l.players,1000) then return false end
+    local names={}
+    for _,n in ipairs(l.players) do
+        if not stringOK(n,80) or n:find("%s") or names[n:lower()] then return false end
+        names[n:lower()]=true
+    end
+    if l.frozen~=nil then
+        if type(l.frozen)~="table" then return false end
+        for k,v in pairs(l.frozen) do if not names[k] or v~=true then return false end end
+    end
+    for k in pairs(l) do if k~="name" and k~="players" and k~="frozen" then return false end end
+    return true
+end
+local allowedHistory={recipient=true,itemID=true,itemLink=true,boss=true,raid=true,ladderID=true,
+    ladderName=true,mode=true,charged=true,chargedPlayer=true,timestamp=true,note=true,manual=true,
+    positionBefore=true,positionAfter=true,actor=true}
+local function validHistory(h)
+    if type(h)~="table" or not stringOK(h.recipient,80) then return false end
+    for k,v in pairs(h) do
+        if not allowedHistory[k] then return false end
+        if type(v)=="string" then
+            -- Item links contain | delimiters by design, but no control bytes.
+            if #v>2048 or v:find("%c") or (k~="itemLink" and v:find("|",1,true)) then return false end
+        elseif type(v)~="number" and type(v)~="boolean" then return false end
+    end
+    return true
+end
+local function validPermissions(p)
+    if type(p)~="table" then return false end
+    local count=0
+    for k,v in pairs(p) do
+        count=count+1
+        if count>100 or not stringOK(k,120) or not k:match("^%d+:") or type(v)~="table" then return false end
+        for a,b in pairs(v) do
+            if not ({create=true,manage=true,award=true,freeze=true,delete=true})[a] or type(b)~="boolean" then return false end
+        end
+    end
+    return true
+end
+local function validState(s)
+    if type(s)~="table" or type(s.ladders)~="table" or not dense(s.order,150)
+        or not integer(s.nextID,1,2147483647) or not dense(s.history,20000)
+        or not validPermissions(s.permissions) then return false end
+    local seen,names={},{}
+    for _,id in ipairs(s.order) do
+        if type(id)~="string" or not id:match("^%d+$") or not integer(tonumber(id),1,s.nextID-1)
+            or seen[id] or not validLadder(s.ladders[id]) then return false end
+        local name=s.ladders[id].name:lower()
+        if names[name] then return false end
+        seen[id],names[name]=true,true
+    end
+    for id in pairs(s.ladders) do if not seen[id] then return false end end
+    for _,h in ipairs(s.history) do if not validHistory(h) then return false end end
+    return true
+end
+
+local S={queue={},incoming={},seen={},requests={},counter=0,transport=false}
+LL.sync=S
+function LL:CurrentRevision() return self.db and revision(self.db) or 0 end
+function LL:SameRevision(rev)
+    return rev==nil or rev==self:CurrentRevision()
+end
+function S:master()
+    return LL.context and not LL.context.personal and LL:Can("permissions")
+end
+function S:active()
+    return LL.context and not LL.context.personal and LL:SameScope(LL:Scope())
+end
+function S:roster(sender)
+    if not stringOK(sender,120) or not GetNumGuildMembers or not GetGuildRosterInfo then return nil end
+    local count=GetNumGuildMembers()
+    if not integer(count,1,10000) then return nil end
+    local exact,match,ambiguous
+    for i=1,count do
+        local name,rank,index=GetGuildRosterInfo(i)
+        if safe(name) and safe(rank) and safe(index) and type(name)=="string" and type(rank)=="string" and integer(index,0,99) then
+            if keyName(name)==keyName(sender) then
+                if exact then return nil end
+                exact={name=name,rank=rank,index=index}
+            elseif sameName(name,sender) then
+                if match then ambiguous=true end
+                match={name=name,rank=rank,index=index}
+            end
+        end
+    end
+    if exact then
+        if not sender:find("-",1,true) and match then return nil end
+        return exact
+    end
+    if not ambiguous then return match end
+end
+function S:reset()
+    self.queue={};self.incoming={};self.seen={};self.requests={}
+    self.pending=nil;self.live=nil;self.remoteRev=nil;self.lastQuery=nil;self.needsSnapshot=nil
+    self.lastBeat=nil;self.snapshotWanted=nil;self.problem=nil;self.lastSend=nil;self.sendError=nil
+    self.scope=LL:Scope();self.wasMaster=self:master() and true or false
+    if self.wasMaster then
+        LL.db.syncRevision=revision(LL.db)
+        LL.db.syncUpdated=LL.db.syncUpdated or time()
+    end
+end
+function S:context()
+    local master=self:master() and true or false
+    if self.scope~=LL:Scope() or self.wasMaster~=master then self:reset() end
+end
+function S:enqueue(kind,p)
+    if not self.transport or not self:active() then return false end
+    self:context()
+    p.scope=LL:Scope()
+    local ok,body=pcall(encode,p)
+    if not ok or #body>MAX_BYTES then self.problem="Sync data exceeds supported size"; return false end
+    local total=math.max(1,math.ceil(#body/CHUNK))
+    if #self.queue+total>MAX_QUEUE then self.problem="Sync queue full"; return false end
+    self.counter=self.counter+1
+    local id=tostring(time()).."."..tostring(math.floor(clock()*1000)).."."..tostring(self.counter)
+    local check=digest(body)
+    for i=1,total do
+        local msg=VERSION.."~"..kind.."~"..id.."~"..i.."~"..total.."~"..check.."~"..body:sub((i-1)*CHUNK+1,i*CHUNK)
+        if #msg>255 then return false end
+        self.queue[#self.queue+1]={msg=msg,kind=kind,created=clock(),request=p.req}
+    end
+    return true
+end
+function S:sendSnapshot()
+    if not self:master() then return false end
+    local data=state(LL.db)
+    if not validState(data) then self.problem="Master data needs repair";return false end
+    local ok=self:enqueue("S",{rev=revision(LL.db),data=data,updated=LL.db.syncUpdated or time()})
+    if ok then self.problem=nil end
+    return ok
+end
+function S:beat()
+    local ok,serialized=pcall(encode,state(LL.db))
+    if not ok then self.problem="Master data needs repair";return false end
+    return self:enqueue("H",{rev=revision(LL.db),hash=digest(serialized)})
+end
+function S:query(force)
+    if not self:active() or not self.transport then return end
+    if self:master() then if force then self.snapshotWanted=true end; return end
+    for _,b in pairs(self.incoming) do if b.kind=="S" then return end end
+    if self.lastQuery and clock()-self.lastQuery<8 then return end
+    if self:enqueue("Q",{rev=LL.db.syncRevision or -1,force=force==true}) then self.lastQuery=clock() end
+end
+function S:connected()
+    return self.transport and self.live~=nil and clock()-self.live<75 and
+        LL.db.syncRevision~=nil and self.remoteRev==revision(LL.db) and not self.problem and not self.needsSnapshot
+end
+function S:ready()
+    return self:master() or (self:connected() and not self.pending)
+end
+function LL:CanEditNow()
+    return self.context and (self.context.personal or S:ready())
+end
+function LL:SyncStatus()
+    if not self.context then return "Waiting for guild data" end
+    if self.context.personal then return "Personal only" end
+    if not S.transport then return "Sync unavailable (addon messaging)" end
+    if S.problem then return S.problem end
+    if S.sendError then return "Game chat delayed; retrying ("..S.sendError..")" end
+    if S:master() then
+        return "Master | Rev "..revision(self.db)..(#S.queue>0 and " | Sending" or " | Ready")
+    end
+    if S.pending then return "Awaiting GM confirmation | Rev "..revision(self.db) end
+    if S:connected() then return "Synced | Rev "..revision(self.db) end
+    if S.live and clock()-S.live<75 then return "Receiving guild data..." end
+    return self.db.syncRevision~=nil and ("Cached | Rev "..revision(self.db).." | Waiting for GM") or "Waiting for GM sync"
+end
+function LL:SyncNow()
+    S:context()
+    self:RequestGuildData()
+    if not S.transport then self:Print("Sync unavailable: addon messaging registration failed.");return end
+    if not S:master() then S.needsSnapshot=true end
+    S:query(true)
+    self:RefreshUI()
+end
+
+-- GM changes are atomic in revision order; only the guild master may publish
+-- changes. Use compact deltas (explicit edits, history append, permission map)
+-- and a full snapshot for initial sync/recovery.
+local raw={}
+local actions={CreateLadder="create",RemoveLadder="delete",AddPlayer="manage",
+    RemovePlayer="manage",ToggleFreeze="freeze",AwardPlayer="award",
+    MoveToBottom="award",RecordAward="award",SetRankPermission="permissions"}
+local public={CreateLadder=true,RemoveLadder=true,AddPlayer=true,RemovePlayer=true,
+    ToggleFreeze=true,AwardPlayer=true}
+local nesting=0
+local function makePatch(op,args,result,beforeHistory)
+    local p={rev=revision(LL.db),updated=LL.db.syncUpdated,op=op}
+    if op=="SetRankPermission" then
+        p.permissions=LL.db.permissions
+    elseif op=="CreateLadder" then
+        p.id=result;p.name=LL.db.ladders[result].name;p.nextID=LL.db.nextLadderID
+    elseif op=="RemoveLadder" then
+        p.id=args[1]
+    elseif op=="AddPlayer" then
+        p.id=args[1];p.player=LL.db.ladders[p.id].players[#LL.db.ladders[p.id].players]
+    elseif op=="RemovePlayer" then
+        p.id=args[1];p.player=type(args[2])=="string" and args[2]:match("^%s*(.-)%s*$") or args[2]
+    elseif op=="ToggleFreeze" then
+        p.id=args[1];p.player=type(args[2])=="string" and args[2]:match("^%s*(.-)%s*$") or args[2];p.frozen=LL:IsFrozen(p.id,p.player)
+    elseif op=="MoveToBottom" then
+        p.id=args[1];p.player=type(args[2])=="string" and args[2]:match("^%s*(.-)%s*$") or args[2]
+    elseif op=="RecordAward" or op=="AwardPlayer" then
+        p.id=result.ladderID
+        p.player=result.charged and result.chargedPlayer or nil
+    end
+    if #LL.db.history>beforeHistory then
+        p.history=LL.db.history[#LL.db.history];p.historyIndex=#LL.db.history
+    end
+    return p
+end
+
+-- Apply only explicit operations to a temporary copy. No local rank bypass,
+-- script evaluation, or caller-selected database key. The GM's result is
+-- authoritative; a missing prerequisite triggers full snapshot recovery.
+local function applyPatch(data,p)
+    local op,id,player=p.op,p.id,p.player
+    if not actions[op] then return false end
+    if op=="SetRankPermission" then
+        if not validPermissions(p.permissions) then return false end
+        data.permissions=p.permissions;return true
+    end
+    if op=="CreateLadder" then
+        if not stringOK(p.name,60) or id~=tostring(data.nextID) or p.nextID~=data.nextID+1 or data.ladders[id] then return false end
+        data.ladders[id]={name=p.name,players={}}
+        data.order[#data.order+1]=id;data.nextID=p.nextID
+    elseif op=="RemoveLadder" then
+        if type(id)~="string" or not data.ladders[id] then return false end
+        data.ladders[id]=nil
+        for i,v in ipairs(data.order) do if v==id then table.remove(data.order,i);break end end
+    else
+        local l=type(id)=="string" and data.ladders[id]
+        local position
+        if player~=nil then
+            if not l or not stringOK(player,80) then return false end
+            for i,n in ipairs(l.players) do if n:lower()==player:lower() then position=i;break end end
+        end
+        if op=="AddPlayer" then
+            if not l or not player or position then return false end
+            l.players[#l.players+1]=player
+        elseif op=="RemovePlayer" then
+            if not position then return false end
+            if l.frozen then l.frozen[l.players[position]:lower()]=nil end
+            table.remove(l.players,position)
+        elseif op=="ToggleFreeze" then
+            if not position or type(p.frozen)~="boolean" then return false end
+            l.frozen=l.frozen or {};l.frozen[l.players[position]:lower()]=p.frozen and true or nil
+        elseif op=="MoveToBottom" or op=="AwardPlayer" or op=="RecordAward" then
+            if player then
+                if not position or (l.frozen and l.frozen[l.players[position]:lower()]) then return false end
+                local slots,movable={},{}
+                for i,n in ipairs(l.players) do
+                    if not l.frozen or not l.frozen[n:lower()] then
+                        slots[#slots+1]=i
+                        if i~=position then movable[#movable+1]=n end
+                    end
+                end
+                movable[#movable+1]=l.players[position]
+                for i,slot in ipairs(slots) do l.players[slot]=movable[i] end
+            elseif op~="RecordAward" then return false end
+        end
+    end
+    if op=="RecordAward" or op=="AwardPlayer" then
+        if not validHistory(p.history) or p.historyIndex~=#data.history+1 then return false end
+        data.history[#data.history+1]=p.history
+    elseif p.history~=nil then return false end
+    return true
+end
+local function commit(op,args,actor)
+    if not LL:Can(actions[op]) then return false,"Permission denied." end
+    local before=#LL.db.history
+    -- Core methods call one another. Do not emit a second revision for nested
+    -- RecordAward/MoveToBottom inside a single click.
+    nesting=nesting+1
+    local called,ok,result=pcall(raw[op],LL,unpack(args,1,args.n or #args))
+    nesting=nesting-1
+    if not called then LL:Print("Action failed: "..tostring(ok));return false,"Action failed." end
+    if not ok then return false,result end
+    if LL.context and not LL.context.personal then
+        LL.db.syncRevision=revision(LL.db)+1
+        LL.db.syncUpdated=time()
+        if #LL.db.history>before and actor then LL.db.history[#LL.db.history].actor=actor end
+        local patch=makePatch(op,args,result,before)
+        if not S:enqueue("D",patch) then S.snapshotWanted=true end
+    end
+    return true,result
+end
+function S:request(op,args)
+    if not public[op] then return false,"This operation must be performed by the GM." end
+    if not self:connected() then return false,"Wait for the GM and current ladder data before editing." end
+    if self.pending then return false,"Another change is awaiting GM confirmation." end
+    local id=tostring(time()).."."..tostring(math.floor(clock()*1000)).."."..tostring(self.counter+1)
+    local packet={op=op,args=args,rev=revision(LL.db),req=id}
+    if not self:enqueue("R",packet) then return false,"Unable to send request." end
+    self.pending={id=id,when=clock()}
+    return true,"Request sent to GM; waiting for confirmation.","pending"
+end
+for op,action in pairs(actions) do
+    local name,required=op,action
+    raw[name]=LL[name]
+    LL[name]=function(self,...)
+        if nesting>0 then return raw[name](self,...) end
+        S:context()
+        if not self:Can(required) then return false,"You do not have permission for this action." end
+        local args={n=select("#",...),...}
+        -- Resolve selected list locally; the GM may have a different tab open.
+        if name=="AddPlayer" or name=="RemovePlayer" or name=="ToggleFreeze" or name=="MoveToBottom" then
+            args[1]=args[1] or self.db.settings.selectedLadder
+        end
+        if name=="AwardPlayer" then
+            args[3]=self.db.settings.pugMode and "pug" or "guild";args.n=3
+        end
+        if self.context.personal or S:master() then
+            return commit(name,args,UnitName and UnitName("player"))
+        end
+        return S:request(name,args)
+    end
+end
+
+local function validRequest(p)
+    if type(p.op)~="string" or not public[p.op] or type(p.args)~="table"
+        or not stringOK(p.req,80) or not integer(p.rev,0,2147483646) then return false end
+    local a=p.args
+    local count=p.op=="CreateLadder" or p.op=="RemoveLadder"
+    count=count and 1 or (p.op=="AwardPlayer" and 3 or 2)
+    if a.n~=count then return false end
+    for k in pairs(a) do if k~="n" and not integer(k,1,count) then return false end end
+    if p.op=="CreateLadder" then return stringOK(a[1],60) end
+    if not stringOK(a[1],20) or not a[1]:match("^%d+$") then return false end
+    if count>=2 and (not stringOK(a[2],80) or a[2]:find("%s")) then return false end
+    if count==3 and a[3]~="guild" and a[3]~="pug" then return false end
+    return true
+end
+function S:handleRequest(p,sender,member)
+    if not self:master() or not validRequest(p) then return end
+    local key=keyName(member.name)..":"..p.req
+    if self.requests[key] then return end
+    self.requests[key]=clock()
+    local allowed=LL:GetRankPermissions(member.index,member.rank)[actions[p.op]]==true
+    local ok,msg
+    if not allowed then ok,msg=false,"Your guild rank cannot perform that action."
+    elseif p.rev~=revision(LL.db) then
+        ok,msg=false,"Ladder changed; sync and retry the action.";self.snapshotWanted=true
+    else
+        local selected=LL.db.settings.selectedLadder
+        ok,msg=commit(p.op,p.args,member.name)
+        if selected and LL.db.ladders[selected] then LL.db.settings.selectedLadder=selected end
+    end
+    local created=ok and p.op=="CreateLadder" and msg or nil
+    if ok then msg="Change committed by GM." end
+    self:enqueue("A",{req=p.req,target=sender,ok=ok==true,rev=revision(LL.db),created=created,message=type(msg)=="string" and msg or "Action failed."})
+    LL:RefreshUI()
+end
+local function install(s,rev,updated,initial)
+    local db=LL.db
+    if initial and db.syncRevision==nil and not db.preSyncBackup and (#db.ladderOrder>0 or #db.history>0 or next(db.permissions)) then
+        db.preSyncBackup=copy(state(db))
+    end
+    db.ladders,db.ladderOrder,db.nextLadderID,db.history,db.permissions=s.ladders,s.order,s.nextID,s.history,s.permissions
+    if not db.ladders[db.settings.selectedLadder] then db.settings.selectedLadder=db.ladderOrder[1] end
+    db.syncRevision,db.syncUpdated=rev,updated
+    LL:RefreshUI()
+end
+function S:handleMaster(kind,p)
+    if self:master() or not integer(p.rev,0,2147483646) then return end
+    self.live=clock()
+    self.remoteRev=math.max(self.remoteRev or 0,p.rev)
+    local rev=revision(LL.db)
+    if kind~="A" and LL.db.syncRevision~=nil and p.rev<rev then
+        -- Delayed snapshots/deltas are harmless. A lower live heartbeat,
+        -- however, indicates a potentially stale/restored master.
+        if kind=="H" then self.problem="GM copy is older; sync paused";self.needsSnapshot=true;LL:RefreshUI() end
+        return
+    end
+    if kind=="H" then
+        if LL.db.syncRevision~=nil and p.rev==rev then
+            local ok,serialized=pcall(encode,state(LL.db))
+            if not ok or p.hash~=digest(serialized) then
+                self.needsSnapshot=true;self.problem="Master checksum differs; resync required"
+            end
+        end
+        if LL.db.syncRevision==nil or p.rev~=rev or self.needsSnapshot then self:query(self.needsSnapshot==true) end
+    elseif kind=="S" then
+        if not validState(p.data) or not integer(p.updated,0,99999999999) then return end
+        if LL.db.syncRevision~=nil and p.rev==rev and encode(state(LL.db))~=encode(p.data) then
+            self.problem="Conflicting master copy; sync paused";self.needsSnapshot=true;return
+        end
+        self.problem=nil;self.needsSnapshot=nil
+        install(p.data,p.rev,p.updated,true)
+    elseif kind=="D" then
+        if LL.db.syncRevision~=nil and p.rev<=rev then return end
+        if LL.db.syncRevision==nil or p.rev~=rev+1 then self.needsSnapshot=true;self:query(true);return end
+        if not integer(p.updated,0,99999999999) then return end
+        if self.needsSnapshot then self:query(true);return end
+        local data=copy(state(LL.db))
+        if not applyPatch(data,p) or not validState(data) then
+            self.needsSnapshot=true;self:query(true);return
+        end
+        self.problem=nil
+        install(data,p.rev,p.updated,false)
+    elseif kind=="A" and self.pending and p.req==self.pending.id and sameName(p.target,UnitName("player")) then
+        if type(p.ok)~="boolean" or not stringOK(p.message,200) then return end
+        self.pending=nil
+        if p.ok and type(p.created)=="string" and LL.db.ladders[p.created] then LL:SelectLadder(p.created) end
+        LL:Print(p.message)
+        if p.rev~=revision(LL.db) then self:query(false) end
+    end
+    LL:RefreshUI()
+end
+function S:receive(prefix,msg,channel,sender)
+    -- Ignore whispers, public/raid chat, secret payloads and other addons.
+    if not safe(prefix) or not safe(msg) or not safe(channel) or not safe(sender) then return end
+    if prefix~=PREFIX or channel~="GUILD" or type(msg)~="string" or #msg>255 or not self:active() then return end
+    self:context()
+    local v,kind,id,i,total,check,part=msg:match("^([^~]+)~([HSDQRA])~([%d%.]+)~(%d+)~(%d+)~(%d+)~(.*)$")
+    i,total=tonumber(i),tonumber(total)
+    if v~=VERSION or not id or #id>45 or not integer(i,1,MAX_PARTS) or not integer(total,i,MAX_PARTS) then return end
+    local fromMaster=kind=="H" or kind=="S" or kind=="D" or kind=="A"
+    if fromMaster and self:master() or not fromMaster and not self:master() then return end
+    local member=self:roster(sender)
+    if not member then LL:RequestGuildData();return end
+    if fromMaster and member.index~=0 then return end
+    if not fromMaster and member.index==0 then return end
+    local key=keyName(member.name)..":"..kind..":"..id
+    if self.seen[key] then return end
+    local b=self.incoming[key]
+    if not b then
+        local count=0 for _ in pairs(self.incoming) do count=count+1 end
+        if count>=MAX_INCOMING then return end
+        b={total=total,check=check,parts={},count=0,updated=clock(),kind=kind}
+        self.incoming[key]=b
+    end
+    if b.total~=total or b.check~=check or #part>CHUNK then self.incoming[key]=nil;return end
+    if not b.parts[i] then b.parts[i]=part;b.count=b.count+1 end
+    b.updated=clock()
+    if b.count~=total then return end
+    self.incoming[key]=nil
+    local body=table.concat(b.parts)
+    if digest(body)~=check then return end
+    local p=decode(body)
+    if type(p)~="table" or p.scope~=LL:Scope() then return end
+    self.seen[key]=clock()
+    if fromMaster then self:handleMaster(kind,p)
+    elseif kind=="R" then self:handleRequest(p,sender,member)
+    elseif kind=="Q" then
+        if p.force==true or p.rev~=revision(LL.db) then
+            -- A player who logged in mid-transfer may have missed early chunks;
+            -- schedule a single follow-up snapshot, rather than one per request.
+            self.snapshotWanted=true
+        elseif #self.queue==0 then self:beat() end
+    end
+end
+function S:tick()
+    self:context()
+    if not self.transport or not self:active() then return end
+    local now=clock()
+    for k,b in pairs(self.incoming) do if now-b.updated>45 then self.incoming[k]=nil end end
+    for k,t in pairs(self.seen) do if now-t>300 then self.seen[k]=nil end end
+    for k,t in pairs(self.requests) do if now-t>300 then self.requests[k]=nil end end
+    if self.pending and now-self.pending.when>90 then
+        local id=self.pending.id
+        self.pending=nil;self.needsSnapshot=true;self.problem="Unconfirmed change; resync required"
+        for i=#self.queue,1,-1 do if self.queue[i].request==id then table.remove(self.queue,i) end end
+        LL:Print("No GM confirmation. Sync before retrying; the request may have committed.")
+        self:query(true);LL:RefreshUI()
+    end
+    if #self.queue==0 then
+        if self:master() then
+            if self.snapshotWanted then
+                self.snapshotWanted=nil
+                self:sendSnapshot()
+            elseif not self.lastBeat or now-self.lastBeat>=15 then
+                self:beat();self.lastBeat=now
+            end
+        elseif not self:connected() and (not self.lastQuery or now-self.lastQuery>=25) then
+            self:query(self.needsSnapshot==true);LL:RefreshUI()
+        end
+    end
+    if #self.queue==0 or self.lastSend and now-self.lastSend<1.05 then return end
+    local item=self.queue[1]
+    if not self:master() and now-item.created>85 then table.remove(self.queue,1);return end
+    self.lastSend=now
+    local ok,result=pcall(self.send,PREFIX,item.msg,"GUILD")
+    if ok and (result==nil or result==0 or result==true) then
+        local hadError=self.sendError
+        self.sendError=nil;table.remove(self.queue,1)
+        if #self.queue==0 or hadError then LL:RefreshUI() end
+    else
+        local err=type(result)=="number" and tostring(result) or "unavailable"
+        if self.sendError~=err then self.sendError=err;LL:RefreshUI() end
+        -- Client throttles / combat lockdown can delay messaging. Don't send
+        -- repeatedly at full speed and never claim acknowledgement.
+        self.lastSend=now+3
+        if now-item.created>1800 then
+            self.queue={};self.snapshotWanted=self:master()
+            LL:Print("Sync transport timed out; retry when communication is available.")
+        end
+    end
+end
+function LL:InitializeSync()
+    if S.initialized then return end
+    S.initialized=true
+    local register=C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix or RegisterAddonMessagePrefix
+    S.send=C_ChatInfo and (C_ChatInfo.SendAddonMessageLogged or C_ChatInfo.SendAddonMessage) or SendAddonMessage
+    if register and S.send then
+        local ok,result=pcall(register,PREFIX)
+        -- Modern enum registration returns 0 (success), old clients boolean.
+        S.transport=ok and (result==true or result==0 or result==nil)
+        if not S.transport and C_ChatInfo and C_ChatInfo.IsAddonMessagePrefixRegistered then
+            S.transport=C_ChatInfo.IsAddonMessagePrefixRegistered(PREFIX)
+        end
+    end
+    local f=CreateFrame("Frame")
+    f:RegisterEvent("CHAT_MSG_ADDON")
+    pcall(f.RegisterEvent,f,"CHAT_MSG_ADDON_LOGGED")
+    f:SetScript("OnEvent",function(_,_,...) S:receive(...) end)
+    local elapsed=0
+    f:SetScript("OnUpdate",function(_,dt)
+        elapsed=elapsed+dt
+        if elapsed>=0.25 then elapsed=0;S:tick() end
+    end)
+    S:context()
+end

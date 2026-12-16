@@ -56,6 +56,7 @@ function time() return 12345 end
 local LL={}
 assert(loadfile("LootLadder/Access.lua"))("LootLadder",LL)
 assert(loadfile("LootLadder/Core.lua"))("LootLadder",LL)
+assert(loadfile("LootLadder/Sync.lua"))("LootLadder",LL)
 assert(loadfile("LootLadder/UI.lua"))("LootLadder",LL)
 LootLadderDB={settings={selectedLadder="1",launcher={shown=true,point="CENTER",x=10,y=20}},
     ladders={["1"]={name="Main Ladder T1",players={"A","B","C","D","E"},frozen={c=true}}},
@@ -66,6 +67,7 @@ LL:InitializeDB()
 guild,rank,rankIndex=nil,nil,nil
 LL:RefreshGuildContext()
 LL:InitializeUI()
+LL:InitializeSync()
 local firstScope
 local function seq(id,expected)
     assert(table.concat(LL:GetLadder(id).players,",")==expected, "Unexpected ladder order")

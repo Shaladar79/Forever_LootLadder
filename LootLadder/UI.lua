@@ -10,7 +10,8 @@ local permissionsFrame, permissionsContent, permissionRows, permissionHint
 local permissionDone, permissionTitle, refreshButton
 local setupOfferedScope, setupScope, ranksReady
 local openTime = 0
-local inputScope
+local inputScope, inputRevision
+local syncButton, syncStatus
 
 local function button(parent, label, width, height)
     local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
@@ -25,6 +26,7 @@ end
 
 local function openInput(title, hint, action)
     inputScope = LL:Scope()
+    inputRevision = LL.CurrentRevision and LL:CurrentRevision()
     submitAction = action
     prompt:SetText(title)
     edit:SetText("")
@@ -36,9 +38,13 @@ end
 local function submitInput()
     if not submitAction then return end
     if not LL:SameScope(inputScope) then dialog:Hide(); LL:Print("Guild context changed. Try again."); return end
-    local ok, message = submitAction(edit:GetText())
+    if LL.SameRevision and not LL:SameRevision(inputRevision) then
+        dialog:Hide(); LL:Print("Ladder changed; reopen and retry.");return
+    end
+    local ok, message, pending = submitAction(edit:GetText())
     if ok then
         dialog:Hide()
+        if pending then LL:Print(message) end
         LL:RefreshUI()
     else
         errorText:SetText(message or "Invalid input.")
@@ -65,8 +71,8 @@ function LL:RefreshPermissions()
     local firstSetup = not self.db.settings.permissionsSetupComplete
     permissionTitle:SetText(firstSetup and "First-time Guild Setup" or "Guild Rank Permissions")
     permissionHint:SetText(ranksReady and (firstSetup and
-        "Choose rank permissions, then Save & Continue. Changes are local for now."
-        or "Local settings only. Guild-wide changes will sync in a later version.")
+        "Choose rank permissions, then Save & Continue. Changes sync automatically."
+        or "Guild rank permissions sync from the guild master.")
         or "Waiting for guild ranks. Use Refresh Ranks or open your guild roster.")
     permissionDone:SetText(firstSetup and "Save & Continue" or "Done")
     permissionDone:SetEnabled(ranksReady or not firstSetup)
@@ -126,7 +132,7 @@ local function initializePermissions()
     permissionHint = text(permissionsFrame,"GameFontHighlightSmall")
     permissionHint:SetPoint("TOP",0,-42)
     permissionHint:SetWidth(500)
-    permissionHint:SetText("Local settings only.")
+    permissionHint:SetText("Guild permissions.")
     local rankLabel = text(permissionsFrame,"GameFontNormalSmall")
     rankLabel:SetPoint("TOPLEFT",20,-85)
     rankLabel:SetText("Guild rank")
@@ -197,7 +203,13 @@ function LL:RefreshUI()
     end
     lastScope = scope
     local access = self:HasEditAccess() and "Editor" or "Read only"
-    status:SetText(ctx and ((ctx.personal and "Personal mode" or (ctx.guild .. " | " .. ctx.rank)) .. " | " .. access .. " | Local only") or "Waiting for guild/rank data...")
+    status:SetText(ctx and ((ctx.personal and "Personal mode" or (ctx.guild .. " | " .. ctx.rank)) .. " | " .. access) or "Waiting for guild/rank data...")
+    local syncLabel = self.SyncStatus and self:SyncStatus() or "Local only"
+    if db.syncUpdated and date then syncLabel=syncLabel.." | Updated "..date("%m/%d %H:%M",db.syncUpdated) end
+    syncStatus:SetText(syncLabel)
+    showControl(syncButton,ctx and not ctx.personal and self.SyncNow~=nil)
+    local editable = not self.CanEditNow or self:CanEditNow()==true
+    newButton:SetEnabled(editable and self:Can("create"))
     showControl(refreshButton,not ctx)
     showControl(newButton,self:Can("create"))
     showControl(removeButton,self:Can("delete"))
@@ -207,7 +219,7 @@ function LL:RefreshUI()
     local selected = db.settings.selectedLadder
     local ladder = self:GetLadder(selected)
     mode:SetText(db.settings.pugMode and "PUG Mode: ON" or "PUG Mode: OFF")
-    removeButton:SetEnabled(ladder ~= nil)
+    removeButton:SetEnabled(editable and ladder ~= nil)
     for i, id in ipairs(db.ladderOrder) do
         local item = db.ladders[id]
         local tab = tabs[i]
@@ -234,8 +246,8 @@ function LL:RefreshUI()
     tabContent:SetHeight(math.max(30, math.ceil(#db.ladderOrder/3)*28))
     heading:SetText(ladder and (ladder.name .. " (" .. #ladder.players .. " players)") or
         (not ctx and "Waiting for guild data. Click Refresh Guild Data to retry."
-        or (self:Can("create") and "Create a new ladder to get started." or "No local ladders. Guild sync is not available yet.")))
-    addButton:SetEnabled(ladder ~= nil)
+        or (self:Can("create") and "Create a new ladder to get started." or "No ladders yet. Use Sync to request the guild lists.")))
+    addButton:SetEnabled(editable and ladder ~= nil)
     local players = ladder and ladder.players or {}
     for i, name in ipairs(players) do
         local row = rows[i]
@@ -263,19 +275,21 @@ function LL:RefreshUI()
         showControl(row.remove,self:Can("manage"))
         row.freeze:SetText(frozen and "Unfreeze" or "Freeze")
         row.label:SetTextColor(frozen and 0.45 or 1, frozen and 0.8 or 1, 1)
-        row.award:SetEnabled(not frozen and self:Can("award"))
+        row.award:SetEnabled(editable and not frozen and self:Can("award"))
+        row.remove:SetEnabled(editable and self:Can("manage"))
+        row.freeze:SetEnabled(editable and self:Can("freeze"))
         row.freeze:SetScript("OnClick", function()
             if not LL:SameScope(scope) then return end
-            local ok,message = LL:ToggleFreeze(selected, name)
-            if not ok then LL:Print(message or "Unable to change freeze.") end
+            local ok,message,pending = LL:ToggleFreeze(selected, name)
+            if not ok or pending then LL:Print(message or "Unable to change freeze.") end
             LL:RefreshUI()
         end)
         row.award:SetScript("OnClick", function()
-            StaticPopup_Show("LOOTLADDER_AWARD_PLAYER", name, ladder.name, {id=selected, name=name, scope=scope})
+            StaticPopup_Show("LOOTLADDER_AWARD_PLAYER", name, ladder.name, {id=selected, name=name, scope=scope, rev=LL.CurrentRevision and LL:CurrentRevision()})
         end)
         row.remove:SetScript("OnClick", function()
             local targetID, targetName = selected, name
-            StaticPopup_Show("LOOTLADDER_REMOVE_PLAYER", targetName, ladder.name, {id=targetID, name=targetName, scope=scope})
+            StaticPopup_Show("LOOTLADDER_REMOVE_PLAYER", targetName, ladder.name, {id=targetID, name=targetName, scope=scope, rev=LL.CurrentRevision and LL:CurrentRevision()})
         end)
         row:Show()
     end
@@ -295,6 +309,7 @@ function LL:ToggleUI()
         openTime = 0
         frame:Show()
         self:RetryGuildData()
+        if self.sync then self.sync:query(false) end
     end
 end
 
@@ -306,7 +321,7 @@ end
 
 function LL:InitializeUI()
     frame = CreateFrame("Frame", "LootLadderMainFrame", UIParent, "BackdropTemplate")
-    frame:SetSize(570, 510)
+    frame:SetSize(570, 535)
     frame:SetPoint("CENTER")
     frame:SetFrameStrata("DIALOG")
     frame:SetMovable(true)
@@ -339,7 +354,7 @@ function LL:InitializeUI()
         if not LL:Can("delete") then return end
         local id = LL.db.settings.selectedLadder
         local ladder = LL:GetLadder(id)
-        if ladder then StaticPopup_Show("LOOTLADDER_REMOVE_LADDER",ladder.name,nil,{id=id,scope=LL:Scope()}) end
+        if ladder then StaticPopup_Show("LOOTLADDER_REMOVE_LADDER",ladder.name,nil,{id=id,scope=LL:Scope(),rev=LL.CurrentRevision and LL:CurrentRevision()}) end
     end)
 
     permissionButton = button(frame,"Settings",110,26)
@@ -363,22 +378,29 @@ function LL:InitializeUI()
 
     status = text(frame,"GameFontHighlightSmall")
     status:SetPoint("TOPLEFT",20,-78)
-    status:SetWidth(530)
+    status:SetWidth(420)
     status:SetJustifyH("LEFT")
+    syncButton = button(frame,"Sync",85,24)
+    syncButton:SetPoint("TOPRIGHT",-20,-76)
+    syncButton:SetScript("OnClick",function() if LL.SyncNow then LL:SyncNow() end end)
+    syncStatus = text(frame,"GameFontHighlightSmall")
+    syncStatus:SetPoint("TOPLEFT",20,-100)
+    syncStatus:SetWidth(530)
+    syncStatus:SetJustifyH("LEFT")
     local tabScroll = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
-    tabScroll:SetPoint("TOPLEFT", 20, -101)
+    tabScroll:SetPoint("TOPLEFT", 20, -126)
     tabScroll:SetSize(500, 86)
     tabContent = CreateFrame("Frame", nil, tabScroll)
     tabContent:SetSize(500, 86)
     tabScroll:SetScrollChild(tabContent)
 
     heading = text(frame, "GameFontNormal")
-    heading:SetPoint("TOPLEFT", 20, -202)
+    heading:SetPoint("TOPLEFT", 20, -227)
     heading:SetWidth(375)
     heading:SetJustifyH("LEFT")
 
     addButton = button(frame, "+ Add Player", 130, 26)
-    addButton:SetPoint("TOPRIGHT", -20, -196)
+    addButton:SetPoint("TOPRIGHT", -20, -221)
     addButton:SetScript("OnClick", function()
         if not LL:Can("manage") then return end
         local id = LL.db.settings.selectedLadder
@@ -389,7 +411,7 @@ function LL:InitializeUI()
     end)
 
     listScroll = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
-    listScroll:SetPoint("TOPLEFT", 20, -236)
+    listScroll:SetPoint("TOPLEFT", 20, -261)
     listScroll:SetPoint("BOTTOMRIGHT", -48, 22)
     listContent = CreateFrame("Frame", nil, listScroll)
     listContent:SetSize(495, 30)
@@ -444,6 +466,7 @@ function LL:InitializeUI()
         OnAccept = function(self,data)
             data = data or self.data
             if not data or not LL:SameScope(data.scope) then return end
+            if LL.SameRevision and not LL:SameRevision(data.rev) then LL:Print("Ladder changed; retry.");return end
             local ok,message = LL:RemoveLadder(data.id)
             LL:Print(message)
             LL:RefreshUI()
@@ -458,8 +481,9 @@ function LL:InitializeUI()
         OnAccept = function(self, data)
             data = data or self.data
             if not data or not data.id or not LL:SameScope(data.scope) then return end
-            local ok, message = LL:AwardPlayer(data.id, data.name)
-            LL:Print(ok and (data.name .. " moved to the lowest unfrozen position.") or message)
+            if LL.SameRevision and not LL:SameRevision(data.rev) then LL:Print("Ladder changed; retry.");return end
+            local ok, message, pending = LL:AwardPlayer(data.id, data.name)
+            LL:Print(ok and not pending and (data.name .. " moved to the lowest unfrozen position.") or message)
             LL:RefreshUI()
         end,
         timeout = 0, whileDead = true, hideOnEscape = true, preferredIndex = 3,
@@ -472,8 +496,9 @@ function LL:InitializeUI()
         OnAccept = function(self, data)
             data = data or self.data
             if data and LL:SameScope(data.scope) then
-                local ok, message = LL:RemovePlayer(data.id, data.name)
-                if not ok then LL:Print(message) end
+                if LL.SameRevision and not LL:SameRevision(data.rev) then LL:Print("Ladder changed; retry.");return end
+                local ok, message, pending = LL:RemovePlayer(data.id, data.name)
+                if not ok or pending then LL:Print(message) end
                 LL:RefreshUI()
             end
         end,
