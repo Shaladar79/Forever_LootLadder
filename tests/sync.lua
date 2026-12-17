@@ -45,7 +45,7 @@ local function client(name,initial)
     }
     e.print=function(msg) e.lastPrint=msg end
     local ll={}
-    for _,path in ipairs({"Access.lua","Core.lua","Sync.lua"}) do
+    for _,path in ipairs({"Access.lua","Core.lua","Raid.lua","Sync.lua"}) do
         assert(loadfile("LootLadder/"..path,"t",e))("LootLadder",ll)
     end
     ll.RefreshUI=function() end
@@ -59,7 +59,7 @@ local function deliver()
     local incoming=bus;bus={}
     for _,msg in ipairs(incoming) do
         for _,c in ipairs(clients) do
-            if c.online and not (c.dropDelta and msg[2]:match("^1~D~")) then c.ll.sync:receive(table.unpack(msg)) end
+            if c.online and not (c.dropDelta and msg[2]:match("^2~D~")) then c.ll.sync:receive(table.unpack(msg)) end
         end
     end
 end
@@ -117,7 +117,7 @@ assert(same(gm,m) and same(gm,l))
 assert(gm.ll:ToggleFreeze("1","E"))
 local queued=clone(gm.ll.sync.queue)
 local prev=v.ll:CurrentRevision()
-for _,q in ipairs(queued) do v.ll.sync:receive("LootLadder04",q.msg,"GUILD","Member") end
+for _,q in ipairs(queued) do v.ll.sync:receive("LootLadder05",q.msg,"GUILD","Member") end
 assert(v.ll:CurrentRevision()==prev)
 waitFor(function() return connected(v) and same(gm,v) and connected(m) end,500)
 assert(v.ll:IsFrozen("1","E"))
@@ -163,7 +163,7 @@ assert(gm.ll:AddPlayer("1","Latest"))
 waitFor(function() return connected(v) and same(gm,v) end,600)
 local latest=v.ll:CurrentRevision()
 for i=#oldSnapshot,1,-1 do
-    v.ll.sync:receive("LootLadder04",oldSnapshot[i].msg,"GUILD","Master")
+    v.ll.sync:receive("LootLadder05",oldSnapshot[i].msg,"GUILD","Master")
 end
 assert(v.ll:CurrentRevision()==latest and same(gm,v))
 -- No peer takeover or offline officer mutation.
@@ -196,3 +196,80 @@ roster[2][2],roster[2][3]="Members",9
 -- The sender detects demotion live on every entry point.
 assert(not l.ll:AddPlayer("1","Denied"))
 print("PASS: five-client guild sync, chunking, freeze/history, two-team conflict, spoof rejection, revoked rank, permissions, deletion, offline catchup, missed delta recovery, replay protection, GM offline safety, backup, transport retry.")
+
+-- Two independent raid sessions of the same master, operated from officers'
+-- own distinct raid rosters. The GM need not be in either raid.
+roster[2][2],roster[2][3]="Raid Leaders",1
+l.ll:RefreshGuildContext()
+assert(gm.ll:SetRankPermission(gm.ll:Scope(),4,"Loot Marshals","award",true))
+local ok,master=gm.ll:CreateLadder("Master Raid T1")
+assert(ok)
+for _,name in ipairs({"A","B","C","D","E","F","G","H"}) do assert(gm.ll:AddPlayer(master,name)) end
+assert(gm.ll:ToggleFreeze(master,"C"))
+waitFor(function() return connected(l) and connected(m) and connected(v) and v.ll:GetLadder(master) and v.ll:CurrentRevision()==gm.ll:CurrentRevision() end,800)
+local function ready(c)
+    return connected(c) and not c.ll.sync.pending and c.ll:CurrentRevision()==gm.ll:CurrentRevision()
+end
+local function allReady() return ready(l) and ready(m) and ready(v) end
+local function order(c,id) return table.concat(c.ll:GetLadder(id).players,",") end
+local function equalOrder(id,expected)
+    for _,c in ipairs({gm,l,m,v}) do assert(order(c,id)==expected,c.name.." wrong order for "..id..": "..order(c,id)) end
+end
+local firstID=tostring(gm.ll.db.nextLadderID)
+local ok,_,pending=l.ll:StartRaid(master,{"D","B","Pug","C","F"},"ForgedOwner")
+assert(ok and pending=="pending")
+waitFor(allReady,600)
+assert(gm.ll:GetLadder(firstID).raid.owner=="Leader","Owner must come from verified guild sender")
+assert(l.ll.db.settings.selectedLadder==firstID)
+equalOrder(firstID,"B,C,D,F")
+equalOrder(master,"A,B,C,D,E,F,G,H")
+assert(not v.ll:StartRaid(master,{"A"}))
+assert(not m.ll:AwardPlayer(firstID,"D"),"Wrong session owner")
+assert(not m.ll:EndRaid(firstID))
+local frozenRev=gm.ll:CurrentRevision()
+local accepted=l.ll:AwardPlayer(firstID,"C")
+if accepted then waitFor(allReady,600) end
+assert(gm.ll:CurrentRevision()==frozenRev,"Frozen award must not commit")
+-- GM rejects overlap, no side effects even when submitted by a valid marshal.
+local rev=gm.ll:CurrentRevision()
+assert(m.ll:StartRaid(master,{"D","A"}))
+waitFor(allReady,600)
+assert(gm.ll:CurrentRevision()==rev)
+local secondID=tostring(gm.ll.db.nextLadderID)
+assert(m.ll:StartRaid(master,{"H","G","A"}))
+waitFor(allReady,600)
+equalOrder(secondID,"A,G,H")
+assert(not gm.ll:RemoveLadder(master))
+assert(l.ll:AwardPlayer(firstID,"D"))
+waitFor(allReady,600)
+equalOrder(firstID,"B,C,F,D")
+assert(m.ll:AwardPlayer(secondID,"G"))
+waitFor(allReady,600)
+equalOrder(secondID,"A,H,G")
+assert(l.ll:AwardPlayer(firstID,"B"))
+waitFor(allReady,600)
+equalOrder(firstID,"F,C,D,B")
+equalOrder(master,"A,B,C,D,E,F,G,H")
+-- Miss updates, request full snapshot while two sessions are still open.
+v.online=false
+assert(gm.ll:ToggleFreeze(firstID,"F"))
+waitFor(function() return ready(l) and ready(m) end,600)
+v.online=true
+v.ll:SyncNow()
+waitFor(allReady,600)
+assert(v.ll:IsFrozen(firstID,"F"))
+assert(v.ll:GetLadder(firstID).raid.awardCount==2)
+local historyCount=#gm.ll.db.history
+assert(l.ll:EndRaid(firstID))
+waitFor(allReady,600)
+equalOrder(master,"A,E,C,F,G,H,D,B")
+assert(not v.ll:GetLadder(firstID) and not l.ll:GetLadder(firstID))
+assert(#gm.ll.db.history==historyCount)
+assert(m.ll:EndRaid(secondID))
+waitFor(allReady,600)
+equalOrder(master,"A,E,C,F,H,D,B,G")
+assert(not l.ll:GetLadder(secondID))
+assert(not gm.ll:IsFrozen(master,"F") and gm.ll:IsFrozen(master,"C"))
+assert(#v.ll.db.history==historyCount)
+assert(gm.ll:ActiveRaidCount(master)==0)
+print("PASS: synchronized raid creation, sender ownership, disjoint raid teams, deferred awards, overlap and owner rejection, snapshot of active raids, atomic master merge and preserved history.")

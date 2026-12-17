@@ -1,7 +1,7 @@
 -- Loot Ladder: named, ordered player lists.
 local addonName, LL = ...
 _G.LootLadder = LL
-LL.version = "0.4.0-alpha"
+LL.version = "0.5.0-alpha"
 
 local function clean(value)
     if type(value) ~= "string" then return nil end
@@ -38,6 +38,8 @@ end
 function LL:RemoveLadder(id)
     if not self:Can("delete") then return false,"You do not have permission to remove ladders." end
     if not id or not self.db.ladders[id] then return false,"Select a ladder first." end
+    local allowed,message=self:CheckLadderMutation(id,"delete")
+    if not allowed then return false,message end
     local name = self.db.ladders[id].name
     for i,key in ipairs(self.db.ladderOrder) do
         if key == id then
@@ -66,6 +68,8 @@ function LL:AddPlayer(id, player)
     if not self:Can("manage") then return false, "You do not have permission for this action." end
     local ladder = self:GetLadder(id)
     if not ladder then return false, "Create or select a ladder first." end
+    local allowed,message=self:CheckLadderMutation(id,"manage")
+    if not allowed then return false,message end
     player = clean(player)
     if not player or #player > 80 or player:find("%s") then return false, "Enter a valid character name without spaces." end
     if self:FindPosition(id, player) then return false, "That player is already on this ladder." end
@@ -78,6 +82,8 @@ function LL:RemovePlayer(id, player)
     local ladder = self:GetLadder(id)
     local index = self:FindPosition(id, player)
     if not ladder or not index then return false, "Player not found." end
+    local allowed,message=self:CheckLadderMutation(id,"manage")
+    if not allowed then return false,message end
     if ladder.frozen then ladder.frozen[ladder.players[index]:lower()] = nil end
     table.remove(ladder.players, index)
     return true, player .. " removed."
@@ -93,30 +99,42 @@ function LL:ToggleFreeze(id, player)
     if not self:Can("freeze") then return false, "You do not have permission for this action." end
     local ladder = self:GetLadder(id)
     local index = self:FindPosition(id, player)
-    if not ladder or not index then return false end
+    if not ladder or not index then return false,"Player not found." end
+    local allowed,message=self:CheckLadderMutation(id,"freeze",player)
+    if not allowed then return false,message end
     ladder.frozen = ladder.frozen or {}
     local key = ladder.players[index]:lower()
     ladder.frozen[key] = not ladder.frozen[key] or nil
     return true
 end
 
-function LL:MoveToBottom(id, player)
-    if not self:Can("award") then return false, "You do not have permission for this action." end
-    local ladder = self:GetLadder(id)
-    local index = self:FindPosition(id, player)
-    if not ladder or not index then return false, "Player not found." end
-    if self:IsFrozen(id, player) then return false, "Unfreeze this player before awarding loot." end
-    local slots, movable = {}, {}
-    local winner = ladder.players[index]
-    for i, name in ipairs(ladder.players) do
-        if not self:IsFrozen(id, name) then
-            slots[#slots+1] = i
-            if i ~= index then movable[#movable+1] = name end
+-- Pure rotation shared by ordinary awards, raid merge, and synced replay.
+function LL:RotateList(ladder,player)
+    player=clean(player)
+    if not ladder or not player then return false,"Player not found." end
+    local index
+    for i,n in ipairs(ladder.players) do if n:lower()==player:lower() then index=i;break end end
+    if not index then return false,"Player not found." end
+    local frozen=ladder.frozen or {}
+    local winner=ladder.players[index]
+    if frozen[winner:lower()] then return false,"Unfreeze this player before awarding loot." end
+    local slots,movable={},{}
+    for i,name in ipairs(ladder.players) do
+        if not frozen[name:lower()] then
+            slots[#slots+1]=i
+            if i~=index then movable[#movable+1]=name end
         end
     end
-    movable[#movable+1] = winner
-    for i, slot in ipairs(slots) do ladder.players[slot] = movable[i] end
-    return true
+    movable[#movable+1]=winner
+    for i,slot in ipairs(slots) do ladder.players[slot]=movable[i] end
+    return true,winner
+end
+
+function LL:MoveToBottom(id,player)
+    if not self:Can("award") then return false,"You do not have permission for this action." end
+    local allowed,message=self:CheckLadderMutation(id,"move")
+    if not allowed then return false,message end
+    return self:RotateList(self:GetLadder(id),player)
 end
 
 -- Internal API for recording an explicitly approved award; no automatic awarding.
@@ -135,13 +153,21 @@ function LL:RecordAward(data)
     if charge and (not ladder or not self:FindPosition(id, chargedPlayer)) then
         return false, "Charged player is not on the selected ladder."
     end
+    if ladder then
+        local allowed,message=self:CheckLadderMutation(id,"award")
+        if not allowed then return false,message end
+    end
     if charge then
-        local ok, message = self:MoveToBottom(id, chargedPlayer)
-        if not ok then return false, message end
+        local ok, canonical = self:RotateList(ladder,chargedPlayer)
+        if not ok then return false, canonical end
+        chargedPlayer=canonical
+        if ladder.raid then self:TrackRaidAward(ladder,canonical) end
     end
     table.insert(self.db.history, {
         recipient = recipient, itemID = data.itemID, itemLink = data.itemLink,
-        boss = data.boss or "Unknown", raid = data.raid or "Unknown",
+        boss = data.boss or "Unknown", raid = (ladder and ladder.raid and ladder.name) or data.raid or "Unknown",
+        masterLadderID=ladder and ladder.raid and ladder.raid.masterID or nil,
+        raidSessionID=ladder and ladder.raid and id or nil,
         ladderID = id, ladderName = ladder and ladder.name, mode = mode,
         charged = charge, chargedPlayer = charge and chargedPlayer or nil,
         timestamp = time(), note = data.note,

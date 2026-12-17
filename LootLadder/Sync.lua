@@ -1,7 +1,7 @@
--- Guild-only synchronization, protocol 1. The actual guild master is the sole
+-- Guild-only synchronization, protocol 2. The actual guild master is the sole
 -- writer. Remote edits are requests carrying the revision the officer viewed.
 local addonName, LL = ...
-local PREFIX, VERSION = "LootLadder04", "1"
+local PREFIX, VERSION = "LootLadder05", "2"
 local CHUNK, MAX_BYTES, MAX_PARTS = 180, 240000, 1400
 local MAX_QUEUE, MAX_INCOMING = 2400, 32
 local unpack = unpack or table.unpack
@@ -105,8 +105,9 @@ local function state(db)
 end
 local function dense(t,max)
     if type(t)~="table" or #t>max then return false end
-    for k in pairs(t) do if not integer(k,1,#t) then return false end end
-    return true
+    local count=0
+    for k in pairs(t) do if not integer(k,1,#t) then return false end;count=count+1 end
+    return count==#t
 end
 local function validLadder(l)
     if type(l)~="table" or not stringOK(l.name,60) or not dense(l.players,1000) then return false end
@@ -119,12 +120,27 @@ local function validLadder(l)
         if type(l.frozen)~="table" then return false end
         for k,v in pairs(l.frozen) do if not names[k] or v~=true then return false end end
     end
-    for k in pairs(l) do if k~="name" and k~="players" and k~="frozen" then return false end end
+    if l.raid~=nil then
+        local r=l.raid
+        if type(r)~="table" or #l.players<1 or #l.players>40 or not stringOK(r.masterID,20)
+            or not r.masterID:match("^%d+$") or not stringOK(r.owner,80) or r.owner:find("%s")
+            or not dense(r.awards,40) or not integer(r.awardCount,#r.awards,2147483646)
+            or (r.awardCount>0 and #r.awards==0) then return false end
+        local seen={}
+        for _,n in ipairs(r.awards) do
+            if not stringOK(n,80) or not names[n:lower()] or seen[n:lower()] then return false end
+            seen[n:lower()]=true
+        end
+        for k in pairs(r) do
+            if k~="masterID" and k~="owner" and k~="awards" and k~="awardCount" then return false end
+        end
+    end
+    for k in pairs(l) do if k~="name" and k~="players" and k~="frozen" and k~="raid" then return false end end
     return true
 end
 local allowedHistory={recipient=true,itemID=true,itemLink=true,boss=true,raid=true,ladderID=true,
     ladderName=true,mode=true,charged=true,chargedPlayer=true,timestamp=true,note=true,manual=true,
-    positionBefore=true,positionAfter=true,actor=true}
+    positionBefore=true,positionAfter=true,actor=true,masterLadderID=true,raidSessionID=true}
 local function validHistory(h)
     if type(h)~="table" or not stringOK(h.recipient,80) then return false end
     for k,v in pairs(h) do
@@ -161,6 +177,26 @@ local function validState(s)
         seen[id],names[name]=true,true
     end
     for id in pairs(s.ladders) do if not seen[id] then return false end end
+    local occupancy={}
+    for _,l in pairs(s.ladders) do
+        if l.raid then
+            local r=l.raid
+            local master=s.ladders[r.masterID]
+            if not master or master.raid then return false end
+            local members,occupied={},occupancy[r.masterID] or {}
+            occupancy[r.masterID]=occupied
+            for _,n in ipairs(master.players) do members[n:lower()]=n end
+            for _,n in ipairs(l.players) do
+                local key=n:lower()
+                if members[key]~=n or occupied[key] then return false end
+                if master.frozen and master.frozen[key] and (not l.frozen or not l.frozen[key]) then return false end
+                occupied[key]=true
+            end
+            for _,winner in ipairs(r.awards) do
+                if members[winner:lower()]~=winner or (master.frozen and master.frozen[winner:lower()]) then return false end
+            end
+        end
+    end
     for _,h in ipairs(s.history) do if not validHistory(h) then return false end end
     return true
 end
@@ -291,14 +327,18 @@ end
 local raw={}
 local actions={CreateLadder="create",RemoveLadder="delete",AddPlayer="manage",
     RemovePlayer="manage",ToggleFreeze="freeze",AwardPlayer="award",
-    MoveToBottom="award",RecordAward="award",SetRankPermission="permissions"}
+    MoveToBottom="award",RecordAward="award",SetRankPermission="permissions",StartRaid="award",EndRaid="award"}
 local public={CreateLadder=true,RemoveLadder=true,AddPlayer=true,RemovePlayer=true,
-    ToggleFreeze=true,AwardPlayer=true}
+    ToggleFreeze=true,AwardPlayer=true,StartRaid=true,EndRaid=true}
 local nesting=0
 local function makePatch(op,args,result,beforeHistory)
     local p={rev=revision(LL.db),updated=LL.db.syncUpdated,op=op}
     if op=="SetRankPermission" then
         p.permissions=LL.db.permissions
+    elseif op=="StartRaid" then
+        p.id=result;p.session=LL.db.ladders[result];p.nextID=LL.db.nextLadderID
+    elseif op=="EndRaid" then
+        p.id=args[1];p.masterID=result
     elseif op=="CreateLadder" then
         p.id=result;p.name=LL.db.ladders[result].name;p.nextID=LL.db.nextLadderID
     elseif op=="RemoveLadder" then
@@ -331,7 +371,15 @@ local function applyPatch(data,p)
         if not validPermissions(p.permissions) then return false end
         data.permissions=p.permissions;return true
     end
-    if op=="CreateLadder" then
+    if op=="StartRaid" then
+        if id~=tostring(data.nextID) or p.nextID~=data.nextID+1 or data.ladders[id]
+            or not validLadder(p.session) or not p.session.raid then return false end
+        data.ladders[id]=p.session;data.order[#data.order+1]=id;data.nextID=p.nextID
+    elseif op=="EndRaid" then
+        if type(id)~="string" or not data.ladders[id] or not data.ladders[id].raid
+            or data.ladders[id].raid.masterID~=p.masterID then return false end
+        if not LL:MergeRaidState(data.ladders,data.order,id) then return false end
+    elseif op=="CreateLadder" then
         if not stringOK(p.name,60) or id~=tostring(data.nextID) or p.nextID~=data.nextID+1 or data.ladders[id] then return false end
         data.ladders[id]={name=p.name,players={}}
         data.order[#data.order+1]=id;data.nextID=p.nextID
@@ -359,15 +407,12 @@ local function applyPatch(data,p)
         elseif op=="MoveToBottom" or op=="AwardPlayer" or op=="RecordAward" then
             if player then
                 if not position or (l.frozen and l.frozen[l.players[position]:lower()]) then return false end
-                local slots,movable={},{}
-                for i,n in ipairs(l.players) do
-                    if not l.frozen or not l.frozen[n:lower()] then
-                        slots[#slots+1]=i
-                        if i~=position then movable[#movable+1]=n end
-                    end
+                local ok,canonical=LL:RotateList(l,player)
+                if not ok then return false end
+                if l.raid then
+                    if op=="MoveToBottom" then return false end
+                    LL:TrackRaidAward(l,canonical)
                 end
-                movable[#movable+1]=l.players[position]
-                for i,slot in ipairs(slots) do l.players[slot]=movable[i] end
             elseif op~="RecordAward" then return false end
         end
     end
@@ -377,13 +422,33 @@ local function applyPatch(data,p)
     elseif p.history~=nil then return false end
     return true
 end
-local function commit(op,args,actor)
+local function sessionTarget(op,args)
+    if op=="RecordAward" then return type(args[1])=="table" and (args[1].ladderID or LL.db.settings.selectedLadder) end
+    if op=="AwardPlayer" or op=="ToggleFreeze" or op=="EndRaid" or op=="MoveToBottom"
+        or op=="AddPlayer" or op=="RemovePlayer" or op=="RemoveLadder" then return args[1] end
+end
+local function mayOperate(op,args,actor,override)
+    local id=sessionTarget(op,args)
+    local l=id and LL.db.ladders[id]
+    if l and l.raid and not LL:CanOperateRaid(id,actor,override) then
+        return false,"Only the raid session owner or guild master can control this raid."
+    end
+    return true
+end
+local function commit(op,args,actor,remote)
     if not LL:Can(actions[op]) then return false,"Permission denied." end
+    local allowed,message=mayOperate(op,args,actor,not remote)
+    if not allowed then return false,message end
     local before=#LL.db.history
     -- Core methods call one another. Do not emit a second revision for nested
     -- RecordAward/MoveToBottom inside a single click.
     nesting=nesting+1
-    local called,ok,result=pcall(raw[op],LL,unpack(args,1,args.n or #args))
+    local called,ok,result
+    if op=="StartRaid" then
+        called,ok,result=pcall(raw[op],LL,args[1],args[2],actor)
+    else
+        called,ok,result=pcall(raw[op],LL,unpack(args,1,args.n or #args))
+    end
     nesting=nesting-1
     if not called then LL:Print("Action failed: "..tostring(ok));return false,"Action failed." end
     if not ok then return false,result end
@@ -418,12 +483,18 @@ for op,action in pairs(actions) do
         if name=="AddPlayer" or name=="RemovePlayer" or name=="ToggleFreeze" or name=="MoveToBottom" then
             args[1]=args[1] or self.db.settings.selectedLadder
         end
+        if name=="StartRaid" then
+            -- Never allow caller-supplied ownership; the verified sender is used.
+            args={n=2,[1]=args[1],[2]=args[2]}
+        end
         if name=="AwardPlayer" then
             args[3]=self.db.settings.pugMode and "pug" or "guild";args.n=3
         end
         if self.context.personal or S:master() then
             return commit(name,args,UnitName and UnitName("player"))
         end
+        local allowed,message=mayOperate(name,args,UnitName and UnitName("player"),false)
+        if not allowed then return false,message end
         return S:request(name,args)
     end
 end
@@ -432,12 +503,13 @@ local function validRequest(p)
     if type(p.op)~="string" or not public[p.op] or type(p.args)~="table"
         or not stringOK(p.req,80) or not integer(p.rev,0,2147483646) then return false end
     local a=p.args
-    local count=p.op=="CreateLadder" or p.op=="RemoveLadder"
+    local count=p.op=="CreateLadder" or p.op=="RemoveLadder" or p.op=="EndRaid"
     count=count and 1 or (p.op=="AwardPlayer" and 3 or 2)
     if a.n~=count then return false end
     for k in pairs(a) do if k~="n" and not integer(k,1,count) then return false end end
     if p.op=="CreateLadder" then return stringOK(a[1],60) end
     if not stringOK(a[1],20) or not a[1]:match("^%d+$") then return false end
+    if p.op=="StartRaid" then return LL:ValidRaidRoster(a[2]) end
     if count>=2 and (not stringOK(a[2],80) or a[2]:find("%s")) then return false end
     if count==3 and a[3]~="guild" and a[3]~="pug" then return false end
     return true
@@ -454,10 +526,10 @@ function S:handleRequest(p,sender,member)
         ok,msg=false,"Ladder changed; sync and retry the action.";self.snapshotWanted=true
     else
         local selected=LL.db.settings.selectedLadder
-        ok,msg=commit(p.op,p.args,member.name)
+        ok,msg=commit(p.op,p.args,member.name,true)
         if selected and LL.db.ladders[selected] then LL.db.settings.selectedLadder=selected end
     end
-    local created=ok and p.op=="CreateLadder" and msg or nil
+    local created=ok and (p.op=="CreateLadder" or p.op=="StartRaid" or p.op=="EndRaid") and msg or nil
     if ok then msg="Change committed by GM." end
     self:enqueue("A",{req=p.req,target=sender,ok=ok==true,rev=revision(LL.db),created=created,message=type(msg)=="string" and msg or "Action failed."})
     LL:RefreshUI()
@@ -508,6 +580,9 @@ function S:handleMaster(kind,p)
             self.needsSnapshot=true;self:query(true);return
         end
         self.problem=nil
+        if p.op=="EndRaid" and LL.db.settings.selectedLadder==p.id then
+            LL.db.settings.selectedLadder=p.masterID
+        end
         install(data,p.rev,p.updated,false)
     elseif kind=="A" and self.pending and p.req==self.pending.id and sameName(p.target,UnitName("player")) then
         if type(p.ok)~="boolean" or not stringOK(p.message,200) then return end

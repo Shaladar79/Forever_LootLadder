@@ -12,6 +12,7 @@ local setupOfferedScope, setupScope, ranksReady
 local openTime = 0
 local inputScope, inputRevision
 local syncButton, syncStatus
+local raidButton, raidInfo
 
 local function button(parent, label, width, height)
     local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
@@ -215,11 +216,25 @@ function LL:RefreshUI()
     showControl(removeButton,self:Can("delete"))
     showControl(permissionButton,self:Can("permissions"))
     showControl(mode,self:Can("award"))
-    showControl(addButton,self:Can("manage"))
     local selected = db.settings.selectedLadder
     local ladder = self:GetLadder(selected)
+    local session=ladder and ladder.raid
+    local active=ladder and not session and self:ActiveRaidCount(selected) or 0
+    local masterLocked=active>0
+    local sessionOwner=not session or self:CanOperateRaid(selected)
+    local listEditable=editable and sessionOwner and not masterLocked
+    showControl(raidButton,ladder and self:Can("award"))
+    raidButton:SetText(session and "End Raid / Merge" or "Start Raid")
+    raidButton:SetEnabled(editable and sessionOwner and ladder~=nil and self:Can("award"))
+    if session then
+        local master=db.ladders[session.masterID]
+        raidInfo:SetText("Master: "..(master and master.name or "Unknown").."\nOwner: "..session.owner.."  |  Awards: "..session.awardCount.."  |  Winners: "..#session.awards)
+    elseif ladder then
+        raidInfo:SetText(masterLocked and ("Master ladder locked: "..active.." active raid session(s).") or (self:Can("award") and "Master ladder  |  Start Raid pulls your raid roster." or "Master ladder"))
+    else raidInfo:SetText("") end
     mode:SetText(db.settings.pugMode and "PUG Mode: ON" or "PUG Mode: OFF")
-    removeButton:SetEnabled(editable and ladder ~= nil)
+    removeButton:SetEnabled(listEditable and ladder~=nil and not session)
+    showControl(addButton,self:Can("manage") and not session)
     for i, id in ipairs(db.ladderOrder) do
         local item = db.ladders[id]
         local tab = tabs[i]
@@ -247,8 +262,17 @@ function LL:RefreshUI()
     heading:SetText(ladder and (ladder.name .. " (" .. #ladder.players .. " players)") or
         (not ctx and "Waiting for guild data. Click Refresh Guild Data to retry."
         or (self:Can("create") and "Create a new ladder to get started." or "No ladders yet. Use Sync to request the guild lists.")))
-    addButton:SetEnabled(editable and ladder ~= nil)
+    addButton:SetEnabled(listEditable and ladder~=nil and not session)
     local players = ladder and ladder.players or {}
+    local wins={}
+    if session then
+        for _,entry in ipairs(db.history) do
+            if entry.raidSessionID==selected and entry.charged and type(entry.chargedPlayer)=="string" then
+                local key=entry.chargedPlayer:lower()
+                wins[key]=(wins[key] or 0)+1
+            end
+        end
+    end
     for i, name in ipairs(players) do
         local row = rows[i]
         if not row then
@@ -269,15 +293,17 @@ function LL:RefreshUI()
         row:ClearAllPoints()
         row:SetPoint("TOPLEFT", listContent, "TOPLEFT", 0, -(i-1)*28)
         local frozen = self:IsFrozen(selected, name)
-        row.label:SetText(i .. ".  " .. name .. (frozen and " (Frozen)" or ""))
+        local count=wins[name:lower()]
+        row.label:SetText(i .. ".  " .. name .. (count and (" (Loot: "..count..")") or "") .. (frozen and " (Frozen)" or ""))
         showControl(row.award,self:Can("award"))
         showControl(row.freeze,self:Can("freeze"))
-        showControl(row.remove,self:Can("manage"))
+        showControl(row.remove,self:Can("manage") and not session)
         row.freeze:SetText(frozen and "Unfreeze" or "Freeze")
         row.label:SetTextColor(frozen and 0.45 or 1, frozen and 0.8 or 1, 1)
-        row.award:SetEnabled(editable and not frozen and self:Can("award"))
-        row.remove:SetEnabled(editable and self:Can("manage"))
-        row.freeze:SetEnabled(editable and self:Can("freeze"))
+        row.award:SetEnabled(listEditable and not frozen and self:Can("award"))
+        row.remove:SetEnabled(listEditable and not session and self:Can("manage"))
+        local canFreeze=self:CheckLadderMutation(selected,"freeze",name)
+        row.freeze:SetEnabled(listEditable and canFreeze==true and self:Can("freeze"))
         row.freeze:SetScript("OnClick", function()
             if not LL:SameScope(scope) then return end
             local ok,message,pending = LL:ToggleFreeze(selected, name)
@@ -321,7 +347,7 @@ end
 
 function LL:InitializeUI()
     frame = CreateFrame("Frame", "LootLadderMainFrame", UIParent, "BackdropTemplate")
-    frame:SetSize(570, 535)
+    frame:SetSize(570, 587)
     frame:SetPoint("CENTER")
     frame:SetFrameStrata("DIALOG")
     frame:SetMovable(true)
@@ -394,13 +420,44 @@ function LL:InitializeUI()
     tabContent:SetSize(500, 86)
     tabScroll:SetScrollChild(tabContent)
 
+    raidInfo=text(frame,"GameFontHighlightSmall")
+    raidInfo:SetPoint("TOPLEFT",20,-220)
+    raidInfo:SetWidth(365)
+    raidInfo:SetJustifyH("LEFT")
+    raidButton=button(frame,"Start Raid",145,26)
+    raidButton:SetPoint("TOPRIGHT",-20,-219)
+    raidButton:SetScript("OnClick",function()
+        local id=LL.db.settings.selectedLadder
+        local l=LL:GetLadder(id)
+        if not l or not LL:Can("award") or LL:CanEditNow()~=true then return end
+        local data={id=id,scope=LL:Scope(),rev=LL:CurrentRevision()}
+        if l.raid then
+            if not LL:CanOperateRaid(id) then return end
+            local master=LL:GetLadder(l.raid.masterID)
+            if master then
+                StaticPopup_Show("LOOTLADDER_END_RAID",l.name,master.name,data)
+            end
+        else
+            local roster,message=LL:CaptureRaidRoster()
+            if not roster then LL:Print(message);return end
+            local projected,errorMessage=LL:ProjectRaid(id,roster)
+            if not projected then LL:Print(errorMessage);return end
+            data.roster=roster
+            if projected.unlisted>0 then
+                LL:Print("Not on this master (excluded): "..table.concat(projected.unlistedNames,", "))
+            end
+            local summary=#projected.players.." matched; "..projected.unlisted.." not on master (excluded)."
+            StaticPopup_Show("LOOTLADDER_START_RAID",l.name,summary,data)
+        end
+    end)
+
     heading = text(frame, "GameFontNormal")
-    heading:SetPoint("TOPLEFT", 20, -227)
+    heading:SetPoint("TOPLEFT", 20, -277)
     heading:SetWidth(375)
     heading:SetJustifyH("LEFT")
 
     addButton = button(frame, "+ Add Player", 130, 26)
-    addButton:SetPoint("TOPRIGHT", -20, -221)
+    addButton:SetPoint("TOPRIGHT", -20, -271)
     addButton:SetScript("OnClick", function()
         if not LL:Can("manage") then return end
         local id = LL.db.settings.selectedLadder
@@ -411,7 +468,7 @@ function LL:InitializeUI()
     end)
 
     listScroll = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
-    listScroll:SetPoint("TOPLEFT", 20, -261)
+    listScroll:SetPoint("TOPLEFT", 20, -311)
     listScroll:SetPoint("BOTTOMRIGHT", -48, 22)
     listContent = CreateFrame("Frame", nil, listScroll)
     listContent:SetSize(495, 30)
@@ -459,6 +516,43 @@ function LL:InitializeUI()
             LL:RetryGuildData()
         end
     end)
+
+    StaticPopupDialogs["LOOTLADDER_START_RAID"]={
+        text="Start a raid session from %s?\n%s",
+        button1="Start Raid",button2="Cancel",
+        OnAccept=function(self,data)
+            data=data or self.data
+            if not data or not LL:SameScope(data.scope) or not LL:SameRevision(data.rev) then
+                LL:Print("Ladder changed; reopen Start Raid.");return
+            end
+            local roster,message=LL:CaptureRaidRoster()
+            if not roster then LL:Print(message);return end
+            local confirmed={}
+            for _,name in ipairs(data.roster) do confirmed[name:lower()]=true end
+            if #roster~=#data.roster then LL:Print("Raid roster changed; reopen Start Raid.");return end
+            for _,name in ipairs(roster) do
+                if not confirmed[name:lower()] then LL:Print("Raid roster changed; reopen Start Raid.");return end
+            end
+            local ok,result,pending=LL:StartRaid(data.id,roster)
+            LL:Print(ok and not pending and "Raid session created." or result)
+            LL:RefreshUI()
+        end,
+        timeout=0,whileDead=true,hideOnEscape=true,preferredIndex=3,
+    }
+    StaticPopupDialogs["LOOTLADDER_END_RAID"]={
+        text="Merge %s into %s? Only loot winners rotate to the bottom. This closes the raid session.",
+        button1="Merge Raid",button2="Cancel",
+        OnAccept=function(self,data)
+            data=data or self.data
+            if not data or not LL:SameScope(data.scope) or not LL:SameRevision(data.rev) then
+                LL:Print("Ladder changed; reopen End Raid.");return
+            end
+            local ok,result,pending=LL:EndRaid(data.id)
+            LL:Print(ok and not pending and "Raid merged into master ladder." or result)
+            LL:RefreshUI()
+        end,
+        timeout=0,whileDead=true,hideOnEscape=true,preferredIndex=3,
+    }
 
     StaticPopupDialogs["LOOTLADDER_REMOVE_LADDER"] = {
         text = "Permanently remove %s and its player list? Previous award history will be kept.",

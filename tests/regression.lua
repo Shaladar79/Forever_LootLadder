@@ -56,6 +56,7 @@ function time() return 12345 end
 local LL={}
 assert(loadfile("LootLadder/Access.lua"))("LootLadder",LL)
 assert(loadfile("LootLadder/Core.lua"))("LootLadder",LL)
+assert(loadfile("LootLadder/Raid.lua"))("LootLadder",LL)
 assert(loadfile("LootLadder/Sync.lua"))("LootLadder",LL)
 assert(loadfile("LootLadder/UI.lua"))("LootLadder",LL)
 LootLadderDB={settings={selectedLadder="1",launcher={shown=true,point="CENTER",x=10,y=20}},
@@ -230,3 +231,79 @@ guilded=true
 identity("Latch Key Kids","GM",0)
 assert(#LL.db.ladderOrder==1 and #LootLadderDB.ladderOrder==1)
 print("PASS: hidden realm, delayed guild/rank data, GM setup, rank fallback, migration, freeze rotation, awards, deletion, rank access, slash guards, permission overrides, stale popup, scope isolation.")
+
+
+-- Actual UI start/merge buttons with a sparse raid roster and unknown PUG.
+local raidroster={[1]="D",[4]="B",[9]="F",[20]="C",[40]="Guest"}
+function IsInRaid() return true end
+function GetRaidRosterInfo(i) return raidroster[i] end
+function GetNumGroupMembers() return 5 end
+local ok,master=LL:CreateLadder("Master raid test")
+assert(ok)
+for _,name in ipairs({"A","B","C","D","E","F","G","H"}) do assert(LL:AddPlayer(master,name)) end
+assert(LL:ToggleFreeze(master,"C"))
+LL:RefreshUI()
+click("Start Raid")
+assert(popup.key=="LOOTLADDER_START_RAID")
+raidroster[40]="ChangedGuest"
+accept()
+assert(LL:ActiveRaidCount(master)==0,"Roster change must cancel start")
+raidroster[40]="Guest"
+click("Start Raid")
+accept()
+local session=LL.db.settings.selectedLadder
+assert(LL:GetLadder(session).raid.masterID==master)
+seq(master,"A,B,C,D,E,F,G,H")
+seq(session,"B,C,D,F")
+assert(not LL:AwardPlayer(master,"A"))
+assert(not LL:RemoveLadder(master))
+assert(not LL:AddPlayer(master,"New"))
+assert(not LL:AddPlayer(session,"Guest"))
+assert(not LL:RemoveLadder(session))
+assert(not LL:ToggleFreeze(session,"C"))
+assert(not LL:AwardPlayer(session,"C"))
+assert(LL:IsFrozen(session,"C"))
+assert(LL:AwardPlayer(session,"B"))
+assert(LL:AwardPlayer(session,"D"))
+assert(LL:AwardPlayer(session,"B"))
+seq(session,"F,C,D,B")
+seq(master,"A,B,C,D,E,F,G,H")
+assert(LL:GetLadder(session).raid.awardCount==3)
+assert(table.concat(LL:GetLadder(session).raid.awards,",")=="D,B")
+assert(LL.db.history[#LL.db.history].masterLadderID==master)
+assert(LL.db.history[#LL.db.history].raidSessionID==session)
+assert(LL:ToggleFreeze(session,"F"))
+local historyCount=#LL.db.history
+assert(not LL:StartRaid(master,{"D","G"}),"Overlapping session must fail")
+local ok,other=LL:StartRaid(master,{"H","G","A"})
+assert(ok)
+seq(other,"A,G,H")
+assert(LL:AwardPlayer(other,"G"))
+LL:SelectLadder(session)
+LL:RefreshUI()
+click("End Raid / Merge")
+assert(popup.key=="LOOTLADDER_END_RAID")
+accept()
+seq(master,"A,E,C,F,G,H,D,B")
+assert(not LL:GetLadder(session) and LL.db.settings.selectedLadder==master)
+assert(#LL.db.history==historyCount+1,"Merge must not double-record awards")
+assert(not LL:EndRaid(session),"Already merged")
+assert(LL:IsFrozen(master,"C") and not LL:IsFrozen(master,"F"))
+assert(not LL:AddPlayer(master,"Blocked"),"Other session still active")
+assert(LL:EndRaid(other))
+seq(master,"A,E,C,F,H,D,B,G")
+assert(LL:ActiveRaidCount(master)==0)
+local ok,empty=LL:StartRaid(master,{"A","Guest"})
+assert(ok and LL:EndRaid(empty))
+seq(master,"A,E,C,F,H,D,B,G")
+assert(LL:AddPlayer(master,"New"))
+-- Qualified vs unqualified names, ambiguity and unmatched roster.
+local ok,names=LL:CreateLadder("Name match test")
+assert(ok)
+for _,name in ipairs({"Alpha-Realm","Beta","Alpha-Other"}) do assert(LL:AddPlayer(names,name)) end
+local result=assert(LL:ProjectRaid(names,{"Beta-Realm","Alpha","Alpha-Other"}))
+assert(table.concat(result.players,",")=="Beta,Alpha-Other")
+assert(result.unlisted==1)
+assert(not LL:ProjectRaid(names,{"Unlisted"}))
+assert(not LL:ProjectRaid(names,{"Beta","beta"}))
+print("PASS: start/merge UI, roster change, master order, repeated wins, frozen slots, separate raid sessions, overlap rejection, locks, no duplicate history, realm-safe matching.")

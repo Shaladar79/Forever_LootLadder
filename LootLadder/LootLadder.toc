@@ -2,10 +2,11 @@
 ## Title: Loot Ladder
 ## Notes: Raid loot history and named loot ladders for WoW: Forever
 ## Author: Shaladar79
-## Version: 0.4.0-alpha
+## Version: 0.5.0-alpha
 ## SavedVariables: LootLadderDB
 
 Access.lua
 Core.lua
+Raid.lua
 Sync.lua
 UI.lua
