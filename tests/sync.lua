@@ -59,7 +59,7 @@ local function deliver()
     local incoming=bus;bus={}
     for _,msg in ipairs(incoming) do
         for _,c in ipairs(clients) do
-            if c.online and not (c.dropDelta and msg[2]:match("^2~D~")) then c.ll.sync:receive(table.unpack(msg)) end
+            if c.online and not (c.dropDelta and msg[2]:match("^3~D~")) then c.ll.sync:receive(table.unpack(msg)) end
         end
     end
 end
@@ -117,7 +117,7 @@ assert(same(gm,m) and same(gm,l))
 assert(gm.ll:ToggleFreeze("1","E"))
 local queued=clone(gm.ll.sync.queue)
 local prev=v.ll:CurrentRevision()
-for _,q in ipairs(queued) do v.ll.sync:receive("LootLadder05",q.msg,"GUILD","Member") end
+for _,q in ipairs(queued) do v.ll.sync:receive("LootLadder051",q.msg,"GUILD","Member") end
 assert(v.ll:CurrentRevision()==prev)
 waitFor(function() return connected(v) and same(gm,v) and connected(m) end,500)
 assert(v.ll:IsFrozen("1","E"))
@@ -163,7 +163,7 @@ assert(gm.ll:AddPlayer("1","Latest"))
 waitFor(function() return connected(v) and same(gm,v) end,600)
 local latest=v.ll:CurrentRevision()
 for i=#oldSnapshot,1,-1 do
-    v.ll.sync:receive("LootLadder05",oldSnapshot[i].msg,"GUILD","Master")
+    v.ll.sync:receive("LootLadder051",oldSnapshot[i].msg,"GUILD","Master")
 end
 assert(v.ll:CurrentRevision()==latest and same(gm,v))
 -- No peer takeover or offline officer mutation.
@@ -178,7 +178,7 @@ waitFor(function() return connected(l) end,500)
 -- Newly installed client with old private data preserves it before adopting
 -- the master (no silent merging).
 local cached=client("Other")
-cached.ll.db.ladderOrder={"99"};cached.ll.db.ladders["99"]={name="Private",players={"Old"}}
+cached.ll.db.ladderOrder={"0","99"};cached.ll.db.ladders["99"]={name="Private",players={"Old"}}
 cached.ll.db.nextLadderID=100
 waitFor(function() return connected(cached) and same(gm,cached) end,500)
 assert(cached.ll.db.preSyncBackup.ladders["99"].name=="Private")
@@ -273,3 +273,58 @@ assert(not gm.ll:IsFrozen(master,"F") and gm.ll:IsFrozen(master,"C"))
 assert(#v.ll.db.history==historyCount)
 assert(gm.ll:ActiveRaidCount(master)==0)
 print("PASS: synchronized raid creation, sender ownership, disjoint raid teams, deferred awards, overlap and owner rejection, snapshot of active raids, atomic master merge and preserved history.")
+
+-- The fresh built-in is present on all clients, accepts ordinary awards and
+-- supports raid sessions just like additional named ladders.
+assert(gm.ll.db.ladderOrder[1]=="0" and v.ll.db.ladderOrder[1]=="0")
+assert(gm.ll:GetLadder("0").permanent and v.ll:GetLadder("0").permanent)
+assert(gm.ll:AddPlayer("0","A"))
+assert(gm.ll:AddPlayer("0","B"))
+assert(gm.ll:AddPlayer("0","C"))
+assert(gm.ll:SetRankPermission(gm.ll:Scope(),1,"Raid Leaders","delete",true))
+waitFor(allReady,600)
+local rev=gm.ll:CurrentRevision()
+assert(not gm.ll:RemoveLadder("0"))
+-- Even a remote officer with Delete permission cannot remove the built-in.
+assert(l.ll:RemoveLadder("0"))
+waitFor(allReady,600)
+assert(gm.ll:CurrentRevision()==rev and gm.ll:GetLadder("0").permanent)
+local sessionID=tostring(gm.ll.db.nextLadderID)
+assert(l.ll:StartRaid("0",{"A","C"}))
+waitFor(allReady,600)
+assert(l.ll:AwardPlayer(sessionID,"A"))
+waitFor(allReady,600)
+equalOrder("0","A,B,C")
+assert(l.ll:EndRaid(sessionID))
+waitFor(allReady,600)
+equalOrder("0","B,C,A")
+assert(not gm.ll:RemoveLadder("0"))
+-- Upgrade an actual saved scope from 0.5.0: a manually named Master Ladder
+-- is adopted in place, including active sessions, history and numeric IDs.
+for _,c in ipairs(clients) do c.online=false end
+local scope="guild:realm-hidden:horde:latch key kids"
+local old={scopes={[scope]={
+    settings={selectedLadder="8",pugMode=false,permissionsSetupComplete=true},
+    ladders={["1"]={name="Alt Ladder T1",players={"Alt"}},
+        ["7"]={name="master ladder",players={"A","B","C"}},
+        ["8"]={name="Raid #8",players={"C","A"},frozen={},raid={masterID="7",owner="Leader",awards={"A"},awardCount=1}}},
+    ladderOrder={"1","7","8"},nextLadderID=9,history={{recipient="A",charged=true,chargedPlayer="A",raidSessionID="8",masterLadderID="7"}},
+    permissions={},syncRevision=20,syncUpdated=1700000000}}}
+local oldMember=client("Member",clone(old))
+assert(oldMember.ll:CurrentRevision()==20 and oldMember.ll.db.masterUpgradePending)
+assert(oldMember.ll.db.ladderOrder[1]=="7" and oldMember.ll:GetLadder("7").permanent)
+local newGM=client("Master",clone(old))
+assert(newGM.ll:CurrentRevision()==21 and newGM.ll.db.ladderOrder[1]=="7")
+assert(not newGM.ll:GetLadder("0") and newGM.ll:GetLadder("8").raid.masterID=="7")
+assert(newGM.ll.db.history[1].masterLadderID=="7")
+newGM.ll:RefreshGuildContext()
+assert(newGM.ll:CurrentRevision()==21,"Migration must only increment once")
+waitFor(function() return connected(oldMember) and oldMember.ll:CurrentRevision()==21 end,600)
+assert(not oldMember.ll.db.masterUpgradePending)
+assert(oldMember.ll:GetLadder("7").name=="Master Ladder")
+assert(newGM.ll:EndRaid("8"))
+waitFor(function() return connected(oldMember) and oldMember.ll:CurrentRevision()==newGM.ll:CurrentRevision() end,600)
+assert(order(oldMember,"7")=="B,C,A" and not oldMember.ll:GetLadder("8"))
+assert(newGM.ll:GetLadder("1").players[1]=="Alt")
+assert(not newGM.ll:RemoveLadder("7"))
+print("PASS: protected built-in synchronized, authorized delete rejected, raid merge into ID 0, old named master adopted without rekeying, active raid and history retained.")

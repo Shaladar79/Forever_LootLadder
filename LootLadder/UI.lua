@@ -219,6 +219,7 @@ function LL:RefreshUI()
     local selected = db.settings.selectedLadder
     local ladder = self:GetLadder(selected)
     local session=ladder and ladder.raid
+    local permanent=ladder and ladder.permanent==true
     local active=ladder and not session and self:ActiveRaidCount(selected) or 0
     local masterLocked=active>0
     local sessionOwner=not session or self:CanOperateRaid(selected)
@@ -230,10 +231,12 @@ function LL:RefreshUI()
         local master=db.ladders[session.masterID]
         raidInfo:SetText("Master: "..(master and master.name or "Unknown").."\nOwner: "..session.owner.."  |  Awards: "..session.awardCount.."  |  Winners: "..#session.awards)
     elseif ladder then
-        raidInfo:SetText(masterLocked and ("Master ladder locked: "..active.." active raid session(s).") or (self:Can("award") and "Master ladder  |  Start Raid pulls your raid roster." or "Master ladder"))
+        local label=permanent and "Permanent Master Ladder" or "Master ladder"
+        raidInfo:SetText(masterLocked and (label.." locked: "..active.." active raid session(s).")
+            or (permanent and "Permanent Master Ladder (cannot be deleted)" or (self:Can("award") and "Master ladder  |  Start Raid pulls your raid roster." or "Master ladder")))
     else raidInfo:SetText("") end
     mode:SetText(db.settings.pugMode and "PUG Mode: ON" or "PUG Mode: OFF")
-    removeButton:SetEnabled(listEditable and ladder~=nil and not session)
+    removeButton:SetEnabled(listEditable and ladder~=nil and not session and not permanent)
     showControl(addButton,self:Can("manage") and not session)
     for i, id in ipairs(db.ladderOrder) do
         local item = db.ladders[id]
@@ -380,7 +383,7 @@ function LL:InitializeUI()
         if not LL:Can("delete") then return end
         local id = LL.db.settings.selectedLadder
         local ladder = LL:GetLadder(id)
-        if ladder then StaticPopup_Show("LOOTLADDER_REMOVE_LADDER",ladder.name,nil,{id=id,scope=LL:Scope(),rev=LL.CurrentRevision and LL:CurrentRevision()}) end
+        if ladder and not ladder.permanent then StaticPopup_Show("LOOTLADDER_REMOVE_LADDER",ladder.name,nil,{id=id,scope=LL:Scope(),rev=LL.CurrentRevision and LL:CurrentRevision()}) end
     end)
 
     permissionButton = button(frame,"Settings",110,26)

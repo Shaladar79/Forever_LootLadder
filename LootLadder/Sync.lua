@@ -1,7 +1,7 @@
--- Guild-only synchronization, protocol 2. The actual guild master is the sole
+-- Guild-only synchronization, protocol 3. The actual guild master is the sole
 -- writer. Remote edits are requests carrying the revision the officer viewed.
 local addonName, LL = ...
-local PREFIX, VERSION = "LootLadder05", "2"
+local PREFIX, VERSION = "LootLadder051", "3"
 local CHUNK, MAX_BYTES, MAX_PARTS = 180, 240000, 1400
 local MAX_QUEUE, MAX_INCOMING = 2400, 32
 local unpack = unpack or table.unpack
@@ -120,6 +120,7 @@ local function validLadder(l)
         if type(l.frozen)~="table" then return false end
         for k,v in pairs(l.frozen) do if not names[k] or v~=true then return false end end
     end
+    if l.permanent~=nil and (l.permanent~=true or l.name~="Master Ladder" or l.raid~=nil) then return false end
     if l.raid~=nil then
         local r=l.raid
         if type(r)~="table" or #l.players<1 or #l.players>40 or not stringOK(r.masterID,20)
@@ -135,7 +136,7 @@ local function validLadder(l)
             if k~="masterID" and k~="owner" and k~="awards" and k~="awardCount" then return false end
         end
     end
-    for k in pairs(l) do if k~="name" and k~="players" and k~="frozen" and k~="raid" then return false end end
+    for k in pairs(l) do if k~="name" and k~="players" and k~="frozen" and k~="raid" and k~="permanent" then return false end end
     return true
 end
 local allowedHistory={recipient=true,itemID=true,itemLink=true,boss=true,raid=true,ladderID=true,
@@ -165,17 +166,23 @@ local function validPermissions(p)
     return true
 end
 local function validState(s)
-    if type(s)~="table" or type(s.ladders)~="table" or not dense(s.order,150)
+    if type(s)~="table" or type(s.ladders)~="table" or not dense(s.order,151)
         or not integer(s.nextID,1,2147483647) or not dense(s.history,20000)
         or not validPermissions(s.permissions) then return false end
-    local seen,names={},{}
-    for _,id in ipairs(s.order) do
-        if type(id)~="string" or not id:match("^%d+$") or not integer(tonumber(id),1,s.nextID-1)
+    local seen,names,permanent={}, {}, 0
+    for i,id in ipairs(s.order) do
+        if type(id)~="string" or not id:match("^%d+$") or not integer(tonumber(id),0,s.nextID-1)
             or seen[id] or not validLadder(s.ladders[id]) then return false end
-        local name=s.ladders[id].name:lower()
+        local l=s.ladders[id]
+        if l.permanent then
+            permanent=permanent+1
+            if i~=1 then return false end
+        elseif id=="0" then return false end
+        local name=l.name:lower()
         if names[name] then return false end
         seen[id],names[name]=true,true
     end
+    if permanent~=1 then return false end
     for id in pairs(s.ladders) do if not seen[id] then return false end end
     local occupancy={}
     for _,l in pairs(s.ladders) do
@@ -384,7 +391,7 @@ local function applyPatch(data,p)
         data.ladders[id]={name=p.name,players={}}
         data.order[#data.order+1]=id;data.nextID=p.nextID
     elseif op=="RemoveLadder" then
-        if type(id)~="string" or not data.ladders[id] then return false end
+        if type(id)~="string" or not data.ladders[id] or data.ladders[id].permanent then return false end
         data.ladders[id]=nil
         for i,v in ipairs(data.order) do if v==id then table.remove(data.order,i);break end end
     else
@@ -536,12 +543,16 @@ function S:handleRequest(p,sender,member)
 end
 local function install(s,rev,updated,initial)
     local db=LL.db
-    if initial and db.syncRevision==nil and not db.preSyncBackup and (#db.ladderOrder>0 or #db.history>0 or next(db.permissions)) then
+    local first=db.ladders[db.ladderOrder[1]]
+    local hasLocalData=#db.ladderOrder>1 or (#db.ladderOrder==1 and (not first or not first.permanent or #first.players>0))
+        or #db.history>0 or next(db.permissions)
+    if initial and db.syncRevision==nil and not db.preSyncBackup and hasLocalData then
         db.preSyncBackup=copy(state(db))
     end
     db.ladders,db.ladderOrder,db.nextLadderID,db.history,db.permissions=s.ladders,s.order,s.nextID,s.history,s.permissions
     if not db.ladders[db.settings.selectedLadder] then db.settings.selectedLadder=db.ladderOrder[1] end
     db.syncRevision,db.syncUpdated=rev,updated
+    db.masterUpgradePending=nil
     LL:RefreshUI()
 end
 function S:handleMaster(kind,p)

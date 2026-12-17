@@ -1,10 +1,10 @@
 # Loot Ladder — WoW: Forever
 
-**Version 0.5.0-alpha:** raid-session ladders and deferred master merges, guild synchronization, rank permissions, named ladders, manual awards, freeze and removal. No automatic loot delivery or item-specific award interface yet.
+**Version 0.5.1-alpha:** permanent built-in Master Ladder, raid-session ladders and deferred master merges, guild synchronization, rank permissions, named ladders, manual awards, freeze and removal. No automatic loot delivery or item-specific award interface yet.
 
 ## Installation
 
-Download the repository ZIP, extract the inner LootLadder directory into the client's Interface/AddOns folder, and restart WoW: Forever. Enable Loot Ladder in AddOns. Target interface: 16001. Keep WTF/SavedVariables intact. All participants must install 0.5.0-alpha: raid sessions use protocol 2, which intentionally does not exchange data with 0.4.0-alpha. Existing SavedVariables and master ladders are retained.
+Download the repository ZIP, extract the inner LootLadder directory into the client's Interface/AddOns folder, and restart WoW: Forever. Enable Loot Ladder in AddOns. Target interface: 16001. Keep WTF/SavedVariables intact. All participants must install 0.5.1-alpha: the permanent-master schema uses protocol 3, intentionally incompatible with older releases. Existing SavedVariables, named ladders, active raid sessions and history are retained.
 
 ## Guild access and setup
 
@@ -22,11 +22,11 @@ The previous unscoped saved ladders/history are copied once to the first verifie
 * Automatic sync works in the background via the game's GUILD addon messages, not an external server. New/reconnecting clients receive a full master snapshot; ordinary changes use compact deltas. The Sync button (or /lootladder sync) requests a full refresh or publishes a full copy on the GM. The window shows Master/Synced/Cached, the revision and last update. Chat restrictions or a large initial transfer can delay synchronization. The addon does not report an officer's request as committed until the master confirms it.
 * Missing, incomplete or out-of-order changes trigger a fresh snapshot. Older copies cannot overwrite newer revisions; same-revision conflicting copies pause sync. Do not restore old GM SavedVariables or transfer guild leadership until the successor has a verified current copy. Recovery from a divergent master or delegated authority is not implemented in this alpha.
 * Protocol checks roster identity, rank, scope, revision, chunk boundaries, checksum and data schema. This is client-side coordination, not server-enforced security; a modified client with GM authority can alter the master. Only guild channels are used, not party/raid or public chat.
-* Snapshot transfer is capped at 240 KB encoded, 150 ladders, 1,000 players per ladder, and 20,000 history records; in practice the byte cap can be reached much earlier. Very large histories need a future paginated/history-reconciliation protocol. The alpha reports oversize snapshots rather than silently truncating data.
+* Snapshot transfer is capped at 240 KB encoded, 151 ladders (one built-in and up to 150 additional ladders), 1,000 players per ladder, and 20,000 history records; in practice the byte cap can be reached much earlier. Very large histories need a future paginated/history-reconciliation protocol. The alpha reports oversize snapshots rather than silently truncating data.
 
 ## Master ladders and raid sessions
 
-Any named permanent ladder (for example Main Ladder T1 or Alt Ladder T1) is a master ladder. Select it while in a raid and click **Start Raid**. Loot Ladder reads the requesting character's live raid roster, filters the master to matching names and displays them in master priority order. Qualified names are matched exactly, or by a unique bare character name when a realm suffix is unavailable. Players not on the master are excluded and listed before confirmation; the addon does not automatically add PUGs or new guild members.
+Every resolved guild or personal scope starts with a built-in **Master Ladder**, pinned as the first tab and selected by default for new users. It is protected from deletion even by the guild master; normal player management, awards, freeze and raid sessions still work. An existing ladder named Master Ladder is adopted in place (retaining ID, players, active raids and history); otherwise an empty permanent Master Ladder is added. Additional named ladders (for example Main Ladder T1 or Alt Ladder T1) remain intact and can also act as independent masters for raid sessions. Select it while in a raid and click **Start Raid**. Loot Ladder reads the requesting character's live raid roster, filters the master to matching names and displays them in master priority order. Qualified names are matched exactly, or by a unique bare character name when a realm suffix is unavailable. Players not on the master are excluded and listed before confirmation; the addon does not automatically add PUGs or new guild members.
 
 The session appears as a separate Raid # tab, showing the master name, session owner, award count and winners. Award Loot moves a charged player to the lowest unfrozen position on the raid session, not the master. Per-player Loot counts show who received awards. Session freeze is temporary and does not change master freeze state; a player already frozen on the master stays frozen in the raid. Each award is recorded immediately with the session and master IDs.
 
@@ -42,7 +42,7 @@ Master: A, B, C, D, E, F. Raid roster: B, D, F. If D receives loot, the raid lad
 
 ## Manage ladders
 
-New Ladder creates a named independent list. Select a ladder using the buttons along the top; Add Player appends a character. Award Loot asks for confirmation and rotates the recipient to the lowest unfrozen slot while other eligible positions advance. Frozen characters remain in their exact slots during awards, and cannot be awarded manually until unfrozen. X removes an individual after confirmation. Remove Ladder confirms permanent deletion of the selected list and its freeze data, selects another list if available, and preserves award history. Manual awards store the character, ladder, positions, time and the requesting character but do not identify or physically deliver an item.
+New Ladder creates a named independent list. Select a ladder using the buttons along the top; Add Player appends a character. Award Loot asks for confirmation and rotates the recipient to the lowest unfrozen slot while other eligible positions advance. Frozen characters remain in their exact slots during awards, and cannot be awarded manually until unfrozen. X removes an individual after confirmation. Remove Ladder confirms permanent deletion of a selected additional list and its freeze data (never the built-in Master Ladder), selects another list if available, and preserves award history. Manual awards store the character, ladder, positions, time and the requesting character but do not identify or physically deliver an item.
 
 If guild data is slow to arrive, the open window retries automatically. Refresh Guild Data and Refresh Ranks retry on demand. Use /lootladder debug for membership, rank and sync status; /lootladder sync to request/publish a full refresh.
 
@@ -50,7 +50,7 @@ Optional commands: /lootladder new NAME, /lootladder add CHARACTER, /lootladder 
 
 ## Test with two or more accounts
 
-1. Install 0.5.0-alpha on the GM and a normal guild member (and preferably a Raid Leader or Lootmaster).
+1. Install 0.5.1-alpha on the GM and a normal guild member (and preferably a Raid Leader or Lootmaster).
 2. On the GM, open Loot Ladder and verify the existing lists. Open Settings to review permissions; keep the character online.
 3. On the member, open Loot Ladder, press Sync if needed, and wait for Synced. Compare ladder positions and freeze status.
 4. GM creates a test ladder, adds test names, freezes a player, awards another, and removes the test ladder. Confirm every operation reaches the member.

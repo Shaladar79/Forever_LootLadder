@@ -1,7 +1,7 @@
 -- Loot Ladder: named, ordered player lists.
 local addonName, LL = ...
 _G.LootLadder = LL
-LL.version = "0.5.0-alpha"
+LL.version = "0.5.1-alpha"
 
 local function clean(value)
     if type(value) ~= "string" then return nil end
@@ -21,6 +21,7 @@ function LL:CreateLadder(name)
     for _, ladder in pairs(self.db.ladders) do
         if ladder.name:lower() == name:lower() then return false, "A ladder with that name already exists." end
     end
+    if #self.db.ladderOrder>=151 then return false,"Too many ladders. Remove an additional ladder first." end
     local id = tostring(self.db.nextLadderID)
     self.db.nextLadderID = self.db.nextLadderID + 1
     self.db.ladders[id] = { name = name, players = {} }

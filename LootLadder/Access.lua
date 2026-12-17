@@ -170,6 +170,51 @@ local function importLegacy(root,db)
     if not db.ladders[db.settings.selectedLadder] then db.settings.selectedLadder = db.ladderOrder[1] end
 end
 
+-- A built-in master is part of every resolved scope, not a user-created
+-- ladder. Reserve ID "0" for new built-ins so existing positive IDs and
+-- active raid references never need to move. Adopt an existing explicitly
+-- named master in place when upgrading.
+local function ensureMaster(db)
+    local id
+    for _,key in ipairs(db.ladderOrder) do
+        local l=db.ladders[key]
+        if l and not l.raid and (l.permanent==true or
+            (type(l.name)=="string" and l.name:lower()=="master ladder")) then
+            id=key;break
+        end
+    end
+    local changed=false
+    if not id then
+        id="0"
+        if db.ladders[id] then
+            id=tostring(db.nextLadderID)
+            while db.ladders[id] do db.nextLadderID=db.nextLadderID+1;id=tostring(db.nextLadderID) end
+            db.nextLadderID=db.nextLadderID+1
+        end
+        db.ladders[id]={name="Master Ladder",players={},permanent=true}
+        changed=true
+    end
+    local l=db.ladders[id]
+    if l.permanent~=true or l.name~="Master Ladder" then
+        l.permanent=true;l.name="Master Ladder";changed=true
+    end
+    if db.ladderOrder[1]~=id then
+        for i=#db.ladderOrder,1,-1 do
+            if db.ladderOrder[i]==id then table.remove(db.ladderOrder,i) end
+        end
+        table.insert(db.ladderOrder,1,id)
+        changed=true
+    end
+    if not db.ladders[db.settings.selectedLadder] then db.settings.selectedLadder=id end
+    return changed
+end
+
+local function emptyBeforeLegacy(db)
+    if #db.ladderOrder==0 then return true end
+    local first=db.ladders[db.ladderOrder[1]]
+    return #db.ladderOrder==1 and first and first.permanent==true and #first.players==0
+end
+
 function LL:InitializeDB()
     LootLadderDB = LootLadderDB or {}
     local root = LootLadderDB
@@ -195,11 +240,21 @@ function LL:RefreshGuildContext()
     end
     db.permissions = db.permissions or {}
     self.db = db
-    if ctx.index == 0 and not root.legacyImportedTo and #db.ladderOrder == 0 and #db.history == 0
+    if ctx.index == 0 and not root.legacyImportedTo and db.syncRevision==nil and emptyBeforeLegacy(db) and #db.history == 0
         and (root.ladders or root.tiers or root.history) then
         importLegacy(root,db)
         root.legacyImportedTo = ctx.key
         self:Print("Previous local ladders copied into " .. ctx.guild .. ". Original backup retained.")
+    end
+    local upgraded=ensureMaster(db)
+    -- A cached non-GM must not invent a revision. Mark the local upgrade so
+    -- the same SavedVariables on a later GM login publish exactly one new
+    -- master revision. A verified full snapshot clears this marker.
+    if upgraded and db.syncRevision~=nil then db.masterUpgradePending=true end
+    if ctx.index==0 and db.masterUpgradePending then
+        db.syncRevision=(tonumber(db.syncRevision) or 0)+1
+        db.syncUpdated=time()
+        db.masterUpgradePending=nil
     end
     if self.sync then self.sync:context() end
 end

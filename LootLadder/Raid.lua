@@ -34,6 +34,9 @@ function LL:CheckLadderMutation(id,action,player)
     local ladder=self:GetLadder(id)
     if not ladder then return false,"Select a ladder first." end
     id=id or self.db.settings.selectedLadder
+    if action=="delete" and ladder.permanent==true then
+        return false,"The built-in Master Ladder cannot be deleted."
+    end
     if not ladder.raid then
         if self:ActiveRaidCount(id)>0 then
             return false,"Master ladder locked while raid sessions are open. Merge them first."
@@ -148,7 +151,7 @@ function LL:StartRaid(masterID,roster,owner)
     if not projected then return false,message end
     owner=owner or (UnitName and UnitName("player"))
     if not validName(owner) then return false,"Unable to identify raid session owner." end
-    if #self.db.ladderOrder>=150 then return false,"Too many ladders. Merge old raid sessions first." end
+    if #self.db.ladderOrder>=151 then return false,"Too many ladders. Merge old raid sessions first." end
     local id=tostring(self.db.nextLadderID)
     if self.db.ladders[id] then return false,"Invalid next ladder ID." end
     local name="Raid #"..id
