@@ -1,7 +1,7 @@
--- Guild-only synchronization, protocol 3. The actual guild master is the sole
+-- Guild-only synchronization, protocol 4. The actual guild master is the sole
 -- writer. Remote edits are requests carrying the revision the officer viewed.
 local addonName, LL = ...
-local PREFIX, VERSION = "LootLadder051", "3"
+local PREFIX, VERSION = "LootLadder053", "4"
 local CHUNK, MAX_BYTES, MAX_PARTS = 180, 240000, 1400
 local MAX_QUEUE, MAX_INCOMING = 2400, 32
 local unpack = unpack or table.unpack
@@ -18,15 +18,7 @@ local function stringOK(v,n)
     return type(v)=="string" and #v>0 and #v<=n and not v:find("[%c|]")
 end
 local function keyName(s) return type(s)=="string" and s:lower() or "" end
-local function sameName(a,b)
-    a,b=keyName(a),keyName(b)
-    if a=="" or b=="" then return false end
-    if a==b then return true end
-    -- Forever can omit a realm suffix. Use a bare name only when one side
-    -- actually lacks a suffix; roster lookup below rejects ambiguous matches.
-    if a:find("-",1,true) and b:find("-",1,true) then return false end
-    return a:match("^[^-]+")==b:match("^[^-]+")
-end
+local function sameName(a,b) return LL:SameCharacterIdentity(a,b) end
 
 -- Deterministic length-prefixed, printable wire format. No Lua evaluation,
 -- deserializing functions or arbitrary keys into SavedVariables.
@@ -113,7 +105,7 @@ local function validLadder(l)
     if type(l)~="table" or not stringOK(l.name,60) or not dense(l.players,1000) then return false end
     local names={}
     for _,n in ipairs(l.players) do
-        if not stringOK(n,80) or n:find("%s") or names[n:lower()] then return false end
+        if not LL:ValidCharacterName(n) or names[n:lower()] then return false end
         names[n:lower()]=true
     end
     if l.frozen~=nil then
@@ -124,7 +116,7 @@ local function validLadder(l)
     if l.raid~=nil then
         local r=l.raid
         if type(r)~="table" or #l.players<1 or #l.players>40 or not stringOK(r.masterID,20)
-            or not r.masterID:match("^%d+$") or not stringOK(r.owner,80) or r.owner:find("%s")
+            or not r.masterID:match("^%d+$") or not LL:ValidCharacterName(r.owner)
             or not dense(r.awards,40) or not integer(r.awardCount,#r.awards,2147483646)
             or (r.awardCount>0 and #r.awards==0) then return false end
         local seen={}
@@ -490,6 +482,10 @@ for op,action in pairs(actions) do
         if name=="AddPlayer" or name=="RemovePlayer" or name=="ToggleFreeze" or name=="MoveToBottom" then
             args[1]=args[1] or self.db.settings.selectedLadder
         end
+        if name=="AddPlayer" then
+            args[2]=self:NormalizeCharacterName(args[2])
+            if not args[2] then return false,"Enter a valid character name (first and surname)." end
+        end
         if name=="StartRaid" then
             -- Never allow caller-supplied ownership; the verified sender is used.
             args={n=2,[1]=args[1],[2]=args[2]}
@@ -498,9 +494,9 @@ for op,action in pairs(actions) do
             args[3]=self.db.settings.pugMode and "pug" or "guild";args.n=3
         end
         if self.context.personal or S:master() then
-            return commit(name,args,UnitName and UnitName("player"))
+            return commit(name,args,LL:CharacterUnitName("player"))
         end
-        local allowed,message=mayOperate(name,args,UnitName and UnitName("player"),false)
+        local allowed,message=mayOperate(name,args,LL:CharacterUnitName("player"),false)
         if not allowed then return false,message end
         return S:request(name,args)
     end
@@ -517,7 +513,7 @@ local function validRequest(p)
     if p.op=="CreateLadder" then return stringOK(a[1],60) end
     if not stringOK(a[1],20) or not a[1]:match("^%d+$") then return false end
     if p.op=="StartRaid" then return LL:ValidRaidRoster(a[2]) end
-    if count>=2 and (not stringOK(a[2],80) or a[2]:find("%s")) then return false end
+    if count>=2 and (not LL:ValidCharacterName(a[2])) then return false end
     if count==3 and a[3]~="guild" and a[3]~="pug" then return false end
     return true
 end
@@ -595,7 +591,7 @@ function S:handleMaster(kind,p)
             LL.db.settings.selectedLadder=p.masterID
         end
         install(data,p.rev,p.updated,false)
-    elseif kind=="A" and self.pending and p.req==self.pending.id and sameName(p.target,UnitName("player")) then
+    elseif kind=="A" and self.pending and p.req==self.pending.id and sameName(p.target,LL:CharacterUnitName("player")) then
         if type(p.ok)~="boolean" or not stringOK(p.message,200) then return end
         self.pending=nil
         if p.ok and type(p.created)=="string" and LL.db.ladders[p.created] then LL:SelectLadder(p.created) end

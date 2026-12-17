@@ -59,7 +59,7 @@ local function deliver()
     local incoming=bus;bus={}
     for _,msg in ipairs(incoming) do
         for _,c in ipairs(clients) do
-            if c.online and not (c.dropDelta and msg[2]:match("^3~D~")) then c.ll.sync:receive(table.unpack(msg)) end
+            if c.online and not (c.dropDelta and msg[2]:match("^4~D~")) then c.ll.sync:receive(table.unpack(msg)) end
         end
     end
 end
@@ -117,7 +117,7 @@ assert(same(gm,m) and same(gm,l))
 assert(gm.ll:ToggleFreeze("1","E"))
 local queued=clone(gm.ll.sync.queue)
 local prev=v.ll:CurrentRevision()
-for _,q in ipairs(queued) do v.ll.sync:receive("LootLadder051",q.msg,"GUILD","Member") end
+for _,q in ipairs(queued) do v.ll.sync:receive("LootLadder053",q.msg,"GUILD","Member") end
 assert(v.ll:CurrentRevision()==prev)
 waitFor(function() return connected(v) and same(gm,v) and connected(m) end,500)
 assert(v.ll:IsFrozen("1","E"))
@@ -163,7 +163,7 @@ assert(gm.ll:AddPlayer("1","Latest"))
 waitFor(function() return connected(v) and same(gm,v) end,600)
 local latest=v.ll:CurrentRevision()
 for i=#oldSnapshot,1,-1 do
-    v.ll.sync:receive("LootLadder051",oldSnapshot[i].msg,"GUILD","Master")
+    v.ll.sync:receive("LootLadder053",oldSnapshot[i].msg,"GUILD","Master")
 end
 assert(v.ll:CurrentRevision()==latest and same(gm,v))
 -- No peer takeover or offline officer mutation.
@@ -328,3 +328,37 @@ assert(order(oldMember,"7")=="B,C,A" and not oldMember.ll:GetLadder("8"))
 assert(newGM.ll:GetLadder("1").players[1]=="Alt")
 assert(not newGM.ll:RemoveLadder("7"))
 print("PASS: protected built-in synchronized, authorized delete rejected, raid merge into ID 0, old named master adopted without rekeying, active raid and history retained.")
+
+-- Test genuine Forever surname APIs and full-name addon senders.
+for _,c in ipairs(clients) do c.online=false end
+roster={{"Master Stone","GM",0},{"Leader Moon","Raid Leaders",1},{"Viewer Lake","Members",9}}
+local g=client("Master Stone")
+local o=client("Leader Moon")
+local w=client("Viewer Lake")
+for _,c in ipairs({g,o,w}) do
+    c.e.UnitName=function() return c.name:match("^(%S+) (.+)$") end
+end
+assert(g.ll:CompletePermissionsSetup(g.ll:Scope()))
+for _,name in ipairs({"Dawn Stone","Kite Leaf","Leader Moon","Other Lake"}) do
+    assert(g.ll:AddPlayer("0",name))
+end
+local function newReady()
+    return connected(o) and connected(w) and not o.ll.sync.pending
+        and o.ll:CurrentRevision()==g.ll:CurrentRevision() and w.ll:CurrentRevision()==g.ll:CurrentRevision()
+end
+waitFor(newReady,600)
+assert(o.ll:AddPlayer("0","Frost Moon"))
+waitFor(newReady,600)
+assert(order(w,"0")=="Dawn Stone,Kite Leaf,Leader Moon,Other Lake,Frost Moon")
+local fullRaid=tostring(g.ll.db.nextLadderID)
+assert(o.ll:StartRaid("0",{"Leader Moon","Frost Moon","Kite Leaf","Dawn Stone"}))
+waitFor(newReady,600)
+assert(g.ll:GetLadder(fullRaid).raid.owner=="Leader Moon")
+assert(order(w,fullRaid)=="Dawn Stone,Kite Leaf,Leader Moon,Frost Moon")
+assert(o.ll:CanOperateRaid(fullRaid))
+assert(o.ll:AwardPlayer(fullRaid,"Dawn Stone"))
+waitFor(newReady,600)
+assert(o.ll:EndRaid(fullRaid))
+waitFor(newReady,600)
+assert(order(w,"0")=="Kite Leaf,Leader Moon,Other Lake,Frost Moon,Dawn Stone")
+print("PASS: full names through guild sync, remote add, owner authorization, award, merge and acknowledgement.")

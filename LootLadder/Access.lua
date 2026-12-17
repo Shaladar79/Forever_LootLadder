@@ -3,6 +3,42 @@ local addonName, LL = ...
 local permissions = {"create", "manage", "award", "freeze", "delete"}
 LL.permissionKeys = permissions
 
+-- Forever character names have two parts. Do not treat UnitName's second
+-- result as a realm; it is the surname on this client. Keep stored spelling
+-- and case, and use the full name for guild authorization.
+function LL:NormalizeCharacterName(value)
+    if (issecretvalue and issecretvalue(value)) or type(value)~="string" or value:find("[%c|]") then return nil end
+    value=value:match("^ *(.-) *$"):gsub(" +"," ")
+    if #value==0 or #value>80 then return nil end
+    return value
+end
+
+function LL:ValidCharacterName(value)
+    local normalized=self:NormalizeCharacterName(value)
+    return normalized~=nil and value==normalized
+end
+
+function LL:CharacterUnitName(unit)
+    if type(UnitName)~="function" then return nil end
+    local first,surname=UnitName(unit)
+    if issecretvalue and (issecretvalue(first) or issecretvalue(surname)) then return nil,true end
+    first=self:NormalizeCharacterName(first)
+    if not first then return nil end
+    if not first:find("[ %-]") and type(surname)=="string" and surname~="" then
+        return self:NormalizeCharacterName(first.." "..surname)
+    end
+    return first
+end
+
+function LL:SameCharacterIdentity(a,b)
+    a,b=self:NormalizeCharacterName(a),self:NormalizeCharacterName(b)
+    if not a or not b then return false end
+    a,b=a:lower(),b:lower()
+    if a==b then return true end
+    if a:find("-",1,true) and b:find("-",1,true) then return false end
+    return a:match("^[^-]+")==b:match("^[^-]+")
+end
+
 local function copy(value)
     if type(value) ~= "table" then return value end
     local result = {}

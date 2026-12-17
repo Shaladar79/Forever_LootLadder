@@ -399,3 +399,44 @@ assert(not LL:CaptureRaidRoster())
 UnitName=nativeUnitName
 issecretvalue=nil
 print("PASS: roster sizes 1-40, sparse 4-member raid with stale counts, placeholder/duplicate filtering, fallback, secret restrictions, real start/merge UI.")
+
+-- Forever character identities consist of first name and surname. A legacy
+-- compact or hyphenated master entry is reusable without losing its place.
+local ok,fullMaster=LL:CreateLadder("Forever full names")
+assert(ok)
+for _,name in ipairs({"Dawn Stone","Brambleleaf","Lyte-Blight","Frost Moon","Frost"}) do
+    assert(LL:AddPlayer(fullMaster,name))
+end
+assert(not LL:AddPlayer(fullMaster,"Bad|Name"))
+assert(not LL:AddPlayer(fullMaster,"Bad\tName"))
+assert(not LL:AddPlayer(fullMaster,"Dawn Stone"))
+primary={[1]="Lyte Blight-Realm",[2]="Bramble",[3]="Dawn Stone",[4]=nil}
+occupied={raid1="Lyte Blight",raid2="Bramble Leaf",raid3="Dawn Stone",raid4="Frost Moon"}
+reported=4
+function UnitName(unit)
+    local value=unit=="player" and "Lyte Blight" or occupied[unit]
+    if not value then return "Unknown" end
+    return value:match("^(%S+) (.+)$")
+end
+captured,warning=LL:CaptureRaidRoster()
+assert(captured and #captured==4 and not warning)
+assert(table.concat(captured,",")=="Lyte Blight-Realm,Bramble Leaf,Dawn Stone,Frost Moon")
+local projected=assert(LL:ProjectRaid(fullMaster,captured))
+assert(table.concat(projected.players,",")=="Dawn Stone,Brambleleaf,Lyte-Blight,Frost Moon")
+assert(projected.unlisted==0)
+local ok,fullSession=LL:StartRaid(fullMaster,captured)
+assert(ok and LL:GetLadder(fullSession).raid.owner=="Lyte Blight")
+assert(LL:AwardPlayer(fullSession,"Dawn Stone"))
+assert(LL:EndRaid(fullSession))
+seq(fullMaster,"Brambleleaf,Lyte-Blight,Frost Moon,Frost,Dawn Stone")
+assert(not LL:ProjectRaid(fullMaster,{"Frost Rock"}),"A different surname cannot inherit first-name priority")
+local ok,ambiguousMaster=LL:CreateLadder("Ambiguous formatting")
+assert(ok)
+assert(LL:AddPlayer(ambiguousMaster,"Frostmoon"))
+assert(LL:AddPlayer(ambiguousMaster,"Frost Moon"))
+assert(LL:AddPlayer(ambiguousMaster,"Dawn Stone"))
+projected=assert(LL:ProjectRaid(ambiguousMaster,{"Frost Moon","Dawn Stone","Frostm Oon"}))
+assert(table.concat(projected.players,",")=="Frost Moon,Dawn Stone")
+assert(projected.unlisted==1)
+UnitName=nativeUnitName
+print("PASS: Forever first/surname capture, full names, legacy formatting, ambiguous names and four-of-four master projection.")

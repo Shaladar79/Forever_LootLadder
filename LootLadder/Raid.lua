@@ -2,16 +2,9 @@
 -- Only charged awards are replayed onto the master when a session is merged.
 local addonName, LL = ...
 
-local function validName(n)
-    return type(n)=="string" and #n>0 and #n<=80 and not n:find("[%s%c|]")
-end
-local function bare(n) return n:lower():match("^[^-]+") end
-local function sameCharacter(a,b)
-    if not validName(a) or not validName(b) then return false end
-    if a:lower()==b:lower() then return true end
-    if a:find("-",1,true) and b:find("-",1,true) then return false end
-    return bare(a)==bare(b)
-end
+local function validName(n) return LL:ValidCharacterName(n) end
+local function bare(n) return n:lower():match("^[^-]+") or n:lower() end
+local function sameCharacter(a,b) return LL:SameCharacterIdentity(a,b) end
 local function safe(v) return not issecretvalue or not issecretvalue(v) end
 
 function LL:ActiveRaidCount(masterID)
@@ -26,7 +19,7 @@ function LL:CanOperateRaid(id,actor,override)
     local ladder=self:GetLadder(id)
     if not ladder or not ladder.raid then return false end
     if override==nil then override=self.context and (self.context.personal or self:Can("permissions")) end
-    if actor==nil then actor=UnitName and UnitName("player") end
+    if actor==nil then actor=self:CharacterUnitName("player") end
     return override==true or sameCharacter(ladder.raid.owner,actor)
 end
 
@@ -61,11 +54,12 @@ end
 -- characters. Keep actual names (including offline roster members).
 local function rosterName(name)
     if not safe(name) or type(name)~="string" then return nil end
-    name=name:match("^%s*(.-)%s*$"):gsub("%-+$","")
-    if not validName(name) then return nil end
+    name=LL:NormalizeCharacterName(name:match("^ *(.-) *$"):gsub("%-+$",""))
+    if not name then return nil end
     local key=bare(name)
     if not key then return nil end
-    local unknown=key=="unknown" or key=="unknownobject" or key=="unknownentity" or key=="unknownbeing"
+    local compact=key:gsub(" ","")
+    local unknown=compact=="unknown" or compact=="unknownobject" or compact=="unknownentity" or compact=="unknownbeing" or compact=="unknownunit"
     if unknown then return nil end
     for _,constant in ipairs({"UNKNOWN","UNKNOWNOBJECT","UNKNOWNENTITY","UNKNOWNBEING","UNKNOWNUNIT"}) do
         local value=_G[constant]
@@ -83,15 +77,9 @@ local function raidUnitName(slot)
     local exists=UnitExists(unit)
     if not safe(exists) then return nil,true end
     if not exists or exists==0 then return nil end
-    local name,realm=UnitName(unit)
-    if not safe(name) then return nil,true end
-    name=rosterName(name)
-    if name and not name:find("-",1,true) and safe(realm) and type(realm)=="string" and realm~="" then
-        -- Use a realm suffix only if exposed through the ordinary game API.
-        local qualified=rosterName(name.."-"..realm)
-        if qualified then name=qualified end
-    end
-    return name
+    local name,blocked=LL:CharacterUnitName(unit)
+    if blocked then return nil,true end
+    return rosterName(name)
 end
 
 -- Requester's actual raid, not the GM's raid. Scan all 40 slots because the
@@ -126,10 +114,20 @@ function LL:CaptureRaidRoster()
             restricted=true
         else
             local name=rosterName(raw)
-            if not name then
-                local blocked
-                name,blocked=raidUnitName(i)
+            if not name or not name:find(" ",1,true) then
+                local unitName,blocked=raidUnitName(i)
                 if blocked then restricted=true end
+                if not name then
+                    name=unitName
+                elseif unitName and unitName:find(" ",1,true) then
+                    -- Prefer a full surname from the same occupied slot when
+                    -- the roster only exposes its first name or old separator.
+                    local base=bare(name)
+                    if base==unitName:lower():match("^([^ ]+)") or
+                        name:lower():gsub("-"," ")==unitName:lower() then
+                        name=unitName
+                    end
+                end
             end
             add(name)
         end
@@ -163,7 +161,7 @@ function LL:CaptureRaidRoster()
     -- count mismatch remains after scanning, its own public name may be the
     -- missing member. Never invent other members or read hidden realm IDs.
     if not restricted and count and count>#roster and type(UnitName)=="function" and (#roster>0 or count==1) then
-        local player=rosterName(UnitName("player"))
+        local player=rosterName(self:CharacterUnitName("player"))
         local found=false
         if player then
             for _,name in ipairs(roster) do if sameCharacter(name,player) then found=true;break end end
@@ -188,6 +186,23 @@ function LL:DebugRaidRoster()
     if not roster then self:Print(warning);return end
     self:Print("Raid roster: "..#roster.." detected: "..table.concat(roster,", "))
     if warning then self:Print(warning) end
+    local id=self.db.settings.selectedLadder
+    local selected=self:GetLadder(id)
+    if selected and selected.raid then
+        id=selected.raid.masterID
+        selected=self:GetLadder(id)
+    end
+    if selected then
+        local projected,message=self:ProjectRaid(id,roster,true)
+        if projected then
+            self:Print(selected.name..": "..#projected.players.." matched: "..table.concat(projected.players,", "))
+            if projected.unlisted>0 then
+                self:Print("Unmatched (not on this master or name differs): "..table.concat(projected.unlistedNames,", "))
+            end
+        else
+            self:Print(selected.name..": "..message)
+        end
+    end
 end
 
 function LL:ValidRaidRoster(roster)
@@ -205,20 +220,35 @@ function LL:ValidRaidRoster(roster)
     return true
 end
 
--- Filter the master order, never the roster order. Only use a bare-name
--- fallback when it is unambiguous in both lists and one side lacks a suffix.
-function LL:ProjectRaid(masterID,roster)
+-- Filter the master order, never the roster order. Exact full names win.
+-- A unique legacy formatting match may omit the separating space or use a
+-- hyphen instead. Never guess a surname from just a first name.
+function LL:ProjectRaid(masterID,roster,diagnosticOnly)
     local master=masterID and self.db.ladders[masterID]
     if not master or master.raid then return nil,"Select a master ladder." end
     if not self:ValidRaidRoster(roster) then return nil,"Invalid or incomplete raid roster." end
     local exact,byBare,rosterBare={}, {}, {}
+    local masterFormat,rosterFormat={},{}
+    local function formatKey(n)
+        local base=bare(n)
+        if base:find(" ",1,true) then return base:gsub(" ",""),true end
+        -- A hyphen may be an old surname separator or a realm suffix; only
+        -- permit this alternate key if compared to a full two-part name.
+        return n:lower():gsub("-",""),false
+    end
+    local function indexFormat(index,n)
+        local k=formatKey(n)
+        if index[k]~=nil then index[k]=false else index[k]=n end
+    end
     for _,n in ipairs(master.players) do
+        indexFormat(masterFormat,n)
         exact[n:lower()]=n
         local k=bare(n)
         if byBare[k]~=nil then byBare[k]=false else byBare[k]=n end
     end
     for _,n in ipairs(roster) do
         local k=bare(n);rosterBare[k]=(rosterBare[k] or 0)+1
+        indexFormat(rosterFormat,n)
     end
     local matched,unlisted={},{}
     for _,n in ipairs(roster) do
@@ -227,6 +257,16 @@ function LL:ProjectRaid(masterID,roster)
             local candidate=byBare[bare(n)]
             if candidate and sameCharacter(candidate,n) then canonical=candidate end
         end
+        if not canonical then
+            local k,full=formatKey(n)
+            local candidate=masterFormat[k]
+            if candidate and rosterFormat[k] and rosterFormat[k]==n then
+                local _,candidateFull=formatKey(candidate)
+                -- Do not equate two differently split full names. A first-
+                -- name-only entry cannot match a two-part name by this key.
+                if full~=candidateFull then canonical=candidate end
+            end
+        end
         if canonical then
             if matched[canonical:lower()] then return nil,"Ambiguous raid character names." end
             matched[canonical:lower()]=true
@@ -234,7 +274,7 @@ function LL:ProjectRaid(masterID,roster)
     end
     -- Do not let the same character compete on two open sessions of this master.
     for _,l in pairs(self.db.ladders) do
-        if l.raid and l.raid.masterID==masterID then
+        if not diagnosticOnly and l.raid and l.raid.masterID==masterID then
             for _,n in ipairs(l.players) do
                 if matched[n:lower()] then return nil,n.." is already in an active raid of this master." end
             end
@@ -256,7 +296,7 @@ function LL:StartRaid(masterID,roster,owner)
     if not self:Can("award") then return false,"Award permission is required to start a raid." end
     local projected,message=self:ProjectRaid(masterID,roster)
     if not projected then return false,message end
-    owner=owner or (UnitName and UnitName("player"))
+    owner=owner or self:CharacterUnitName("player")
     if not validName(owner) then return false,"Unable to identify raid session owner." end
     if #self.db.ladderOrder>=151 then return false,"Too many ladders. Merge old raid sessions first." end
     local id=tostring(self.db.nextLadderID)

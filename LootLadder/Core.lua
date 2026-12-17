@@ -1,7 +1,7 @@
 -- Loot Ladder: named, ordered player lists.
 local addonName, LL = ...
 _G.LootLadder = LL
-LL.version = "0.5.2-alpha"
+LL.version = "0.5.3-alpha"
 
 local function clean(value)
     if type(value) ~= "string" then return nil end
@@ -71,8 +71,8 @@ function LL:AddPlayer(id, player)
     if not ladder then return false, "Create or select a ladder first." end
     local allowed,message=self:CheckLadderMutation(id,"manage")
     if not allowed then return false,message end
-    player = clean(player)
-    if not player or #player > 80 or player:find("%s") then return false, "Enter a valid character name without spaces." end
+    player = self:NormalizeCharacterName(player)
+    if not player then return false, "Enter a valid character name (first and surname)." end
     if self:FindPosition(id, player) then return false, "That player is already on this ladder." end
     table.insert(ladder.players, player)
     return true, player .. " added."

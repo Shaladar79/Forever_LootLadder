@@ -451,7 +451,7 @@ function LL:InitializeUI()
                 LL:Print("Detected raid: "..table.concat(roster,", "))
             end
             if projected.unlisted>0 then
-                LL:Print("Not on this master (excluded): "..table.concat(projected.unlistedNames,", "))
+                LL:Print("Unmatched (not on this master or name differs): "..table.concat(projected.unlistedNames,", "))
             end
             local summary=#roster.." detected: "..#projected.players.." matched, "..projected.unlisted.." excluded."
             if message then summary=summary.."\nReview the detected names in chat." end
@@ -470,7 +470,7 @@ function LL:InitializeUI()
         if not LL:Can("manage") then return end
         local id = LL.db.settings.selectedLadder
         if not id then return end
-        openInput("Add Player", "Enter the character name.", function(value)
+        openInput("Add Player", "Enter the full character name (first and surname).", function(value)
             return LL:AddPlayer(id, value)
         end)
     end)
