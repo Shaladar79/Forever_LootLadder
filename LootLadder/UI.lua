@@ -1,6 +1,6 @@
 -- Named ladder manager and draggable launcher.
 local addonName, LL = ...
-local frame, launcher, tabContent, listContent, listScroll, heading, addButton, mode
+local frame, launcher, tabContent, listContent, listScroll, heading, addButton
 local tabs, rows = {}, {}
 local dialog, edit, prompt, errorText, submitButton
 local submitAction
@@ -12,7 +12,8 @@ local setupOfferedScope, setupScope, ranksReady
 local openTime = 0
 local inputScope, inputRevision
 local syncButton, syncStatus
-local raidButton, raidInfo
+local raidButton, raidInfo, raidRefreshButton, guestHeading
+local guestRows={}
 
 local function button(parent, label, width, height)
     local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
@@ -215,7 +216,6 @@ function LL:RefreshUI()
     showControl(newButton,self:Can("create"))
     showControl(removeButton,self:Can("delete"))
     showControl(permissionButton,self:Can("permissions"))
-    showControl(mode,self:Can("award"))
     local selected = db.settings.selectedLadder
     local ladder = self:GetLadder(selected)
     local session=ladder and ladder.raid
@@ -227,15 +227,21 @@ function LL:RefreshUI()
     showControl(raidButton,ladder and self:Can("award"))
     raidButton:SetText(session and "End Raid / Merge" or "Start Raid")
     raidButton:SetEnabled(editable and sessionOwner and ladder~=nil and self:Can("award"))
+    local rosterPending=session and self:RaidRosterPending(selected)
+    local canRefresh=session and self:Can("award") and self:CanRefreshRaid(selected)
+    showControl(raidRefreshButton,canRefresh)
+    raidRefreshButton:SetEnabled(editable and canRefresh==true)
     if session then
         local master=db.ladders[session.masterID]
-        raidInfo:SetText("Master: "..(master and master.name or "Unknown").."\nOwner: "..session.owner.."  |  Awards: "..session.awardCount.."  |  Winners: "..#session.awards)
+        local absent=0
+        for _ in pairs(session.absent or {}) do absent=absent+1 end
+        raidInfo:SetText("Master: "..(master and master.name or "Unknown").."\nOwner: "..session.owner.."  |  Awards: "..session.awardCount.."  |  Winners: "..#session.awards
+            .."\nPresent: "..(#ladder.players-absent).." ranked  |  Absent: "..absent.."  |  Guests: "..#(session.guests or {})..(rosterPending and "  |  Refresh needed" or ""))
     elseif ladder then
         local label=permanent and "Permanent Master Ladder" or "Master ladder"
         raidInfo:SetText(masterLocked and (label.." locked: "..active.." active raid session(s).")
             or (permanent and "Permanent Master Ladder (cannot be deleted)" or (self:Can("award") and "Master ladder  |  Start Raid pulls your raid roster." or "Master ladder")))
     else raidInfo:SetText("") end
-    mode:SetText(db.settings.pugMode and "PUG Mode: ON" or "PUG Mode: OFF")
     removeButton:SetEnabled(listEditable and ladder~=nil and not session and not permanent)
     showControl(addButton,self:Can("manage") and not session)
     for i, id in ipairs(db.ladderOrder) do
@@ -297,13 +303,14 @@ function LL:RefreshUI()
         row:SetPoint("TOPLEFT", listContent, "TOPLEFT", 0, -(i-1)*28)
         local frozen = self:IsFrozen(selected, name)
         local count=wins[name:lower()]
-        row.label:SetText(i .. ".  " .. name .. (count and (" (Loot: "..count..")") or "") .. (frozen and " (Frozen)" or ""))
+        local absent=session and self:IsRaidAbsent(selected,name)
+        row.label:SetText(i .. ".  " .. name .. (count and (" (Loot: "..count..")") or "") .. (absent and " (Absent)" or (frozen and " (Frozen)" or "")))
         showControl(row.award,self:Can("award"))
         showControl(row.freeze,self:Can("freeze"))
         showControl(row.remove,self:Can("manage") and not session)
-        row.freeze:SetText(frozen and "Unfreeze" or "Freeze")
-        row.label:SetTextColor(frozen and 0.45 or 1, frozen and 0.8 or 1, 1)
-        row.award:SetEnabled(listEditable and not frozen and self:Can("award"))
+        row.freeze:SetText(absent and "Absent" or (frozen and "Unfreeze" or "Freeze"))
+        row.label:SetTextColor(absent and 1 or (frozen and 0.45 or 1), absent and 0.65 or (frozen and 0.8 or 1), absent and 0.3 or 1)
+        row.award:SetEnabled(listEditable and not frozen and not rosterPending and self:Can("award"))
         row.remove:SetEnabled(listEditable and not session and self:Can("manage"))
         local canFreeze=self:CheckLadderMutation(selected,"freeze",name)
         row.freeze:SetEnabled(listEditable and canFreeze==true and self:Can("freeze"))
@@ -323,7 +330,30 @@ function LL:RefreshUI()
         row:Show()
     end
     for i = #players + 1, #rows do rows[i]:Hide() end
-    listContent:SetHeight(math.max(30, #players*28))
+    local guests=session and session.guests or {}
+    local height=#players*28
+    if #guests>0 then
+        guestHeading:ClearAllPoints()
+        guestHeading:SetPoint("TOPLEFT",listContent,"TOPLEFT",8,-height-8)
+        guestHeading:Show()
+        height=height+28
+        local labels={pug="PUG",unranked="Guild member - not ranked",unknown="Guest - guild unknown"}
+        for i,g in ipairs(guests) do
+            local label=guestRows[i]
+            if not label then
+                label=text(listContent,"GameFontHighlightSmall")
+                label:SetWidth(475);label:SetJustifyH("LEFT")
+                guestRows[i]=label
+            end
+            label:ClearAllPoints()
+            label:SetPoint("TOPLEFT",listContent,"TOPLEFT",8,-height-4)
+            label:SetText(g.name.."  -  "..(labels[g.status] or "Guest"))
+            label:Show()
+            height=height+24
+        end
+    else guestHeading:Hide() end
+    for i=#guests+1,#guestRows do guestRows[i]:Hide() end
+    listContent:SetHeight(math.max(30,height))
     if lastSelected ~= selected then listScroll:SetVerticalScroll(0) end
     lastSelected = selected
     self:RefreshPermissions()
@@ -346,6 +376,13 @@ function LL:UpdateLauncher()
     if not launcher then return end
     if LootLadderDB.settings.launcher.shown then launcher:Show()
     else launcher:Hide() end
+end
+
+local function submitRaidRefresh(id,roster)
+    local ok,message=LL:RefreshRaidRoster(id,roster)
+    if ok then LL:TrackLocalRaid(id) end
+    LL:Print(message or (ok and "Raid roster refreshed." or "Unable to refresh raid roster."))
+    LL:RefreshUI()
 end
 
 function LL:InitializeUI()
@@ -397,14 +434,6 @@ function LL:InitializeUI()
     refreshButton:SetPoint("TOPLEFT",20,-46)
     refreshButton:SetScript("OnClick",function() LL:RetryGuildData() end)
 
-    mode = button(frame, "PUG Mode: OFF", 140, 26)
-    mode:SetPoint("TOPRIGHT", -20, -46)
-    mode:SetScript("OnClick", function()
-        local ok,message = LL:SetPugMode(not LL.db.settings.pugMode)
-        if not ok then LL:Print(message) end
-        LL:RefreshUI()
-    end)
-
     status = text(frame,"GameFontHighlightSmall")
     status:SetPoint("TOPLEFT",20,-78)
     status:SetWidth(420)
@@ -453,11 +482,26 @@ function LL:InitializeUI()
             if projected.unlisted>0 then
                 LL:Print("Unmatched (not on this master or name differs): "..table.concat(projected.unlistedNames,", "))
             end
-            local summary=#roster.." detected: "..#projected.players.." matched, "..projected.unlisted.." excluded."
+            local summary=#roster.." detected: "..#projected.players.." matched, "..projected.unlisted.." unranked."
             if message then summary=summary.."\nReview the detected names in chat." end
             StaticPopup_Show("LOOTLADDER_START_RAID",l.name,summary,data)
         end
     end)
+
+    raidRefreshButton=button(frame,"Refresh Raid Roster",145,25)
+    raidRefreshButton:SetPoint("TOPRIGHT",-20,-246)
+    raidRefreshButton:SetScript("OnClick",function()
+        local id=LL.db.settings.selectedLadder
+        if not LL:Can("award") or not LL:CanRefreshRaid(id) or LL:CanEditNow()~=true then return end
+        local roster,warning=LL:CaptureRaidRoster()
+        if not roster then LL:Print(warning);return end
+        if warning then
+            LL:Print(warning)
+            LL:Print("Detected raid: "..table.concat(roster,", "))
+            StaticPopup_Show("LOOTLADDER_REFRESH_RAID",warning,#roster,{id=id,scope=LL:Scope(),rev=LL:CurrentRevision(),roster=roster})
+        else submitRaidRefresh(id,roster) end
+    end)
+    raidRefreshButton:Hide()
 
     heading = text(frame, "GameFontNormal")
     heading:SetPoint("TOPLEFT", 20, -277)
@@ -481,6 +525,9 @@ function LL:InitializeUI()
     listContent = CreateFrame("Frame", nil, listScroll)
     listContent:SetSize(495, 30)
     listScroll:SetScrollChild(listContent)
+    guestHeading=text(listContent,"GameFontNormal")
+    guestHeading:SetText("Unranked raid members (not on ladder)")
+    guestHeading:Hide()
 
     dialog = CreateFrame("Frame", nil, frame, "BackdropTemplate")
     dialog:SetSize(360, 160)
@@ -547,6 +594,22 @@ function LL:InitializeUI()
         end,
         timeout=0,whileDead=true,hideOnEscape=true,preferredIndex=3,
     }
+    StaticPopupDialogs["LOOTLADDER_REFRESH_RAID"]={
+        text="%s\n\nApply the %s detected names? Missing players will be frozen until seen again.",
+        button1="Refresh Roster",button2="Cancel",
+        OnAccept=function(self,data)
+            data=data or self.data
+            if not data or not LL:SameScope(data.scope) or not LL:SameRevision(data.rev) or not LL:CanRefreshRaid(data.id) then return end
+            local roster,message=LL:CaptureRaidRoster()
+            if not roster then LL:Print(message);return end
+            local keys={}
+            for _,name in ipairs(data.roster) do keys[name:lower()]=true end
+            if #roster~=#data.roster then LL:Print("Roster changed; refresh again.");return end
+            for _,n in ipairs(roster) do if not keys[n:lower()] then LL:Print("Roster changed; refresh again.");return end end
+            submitRaidRefresh(data.id,roster)
+        end,
+        timeout=0,whileDead=true,hideOnEscape=true,preferredIndex=3,
+    }
     StaticPopupDialogs["LOOTLADDER_END_RAID"]={
         text="Merge %s into %s? Only loot winners rotate to the bottom. This closes the raid session.",
         button1="Merge Raid",button2="Cancel",
@@ -584,6 +647,7 @@ function LL:InitializeUI()
             data = data or self.data
             if not data or not data.id or not LL:SameScope(data.scope) then return end
             if LL.SameRevision and not LL:SameRevision(data.rev) then LL:Print("Ladder changed; retry.");return end
+            if LL:RaidRosterPending(data.id) then LL:Print("Wait for the raid roster update or click Refresh Raid Roster.");return end
             local ok, message, pending = LL:AwardPlayer(data.id, data.name)
             LL:Print(ok and not pending and (data.name .. " moved to the lowest unfrozen position.") or message)
             LL:RefreshUI()

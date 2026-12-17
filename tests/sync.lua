@@ -59,7 +59,7 @@ local function deliver()
     local incoming=bus;bus={}
     for _,msg in ipairs(incoming) do
         for _,c in ipairs(clients) do
-            if c.online and not (c.dropDelta and msg[2]:match("^4~D~")) then c.ll.sync:receive(table.unpack(msg)) end
+            if c.online and not (c.dropDelta and msg[2]:match("^5~D~")) then c.ll.sync:receive(table.unpack(msg)) end
         end
     end
 end
@@ -117,7 +117,7 @@ assert(same(gm,m) and same(gm,l))
 assert(gm.ll:ToggleFreeze("1","E"))
 local queued=clone(gm.ll.sync.queue)
 local prev=v.ll:CurrentRevision()
-for _,q in ipairs(queued) do v.ll.sync:receive("LootLadder053",q.msg,"GUILD","Member") end
+for _,q in ipairs(queued) do v.ll.sync:receive("LootLadder054",q.msg,"GUILD","Member") end
 assert(v.ll:CurrentRevision()==prev)
 waitFor(function() return connected(v) and same(gm,v) and connected(m) end,500)
 assert(v.ll:IsFrozen("1","E"))
@@ -163,7 +163,7 @@ assert(gm.ll:AddPlayer("1","Latest"))
 waitFor(function() return connected(v) and same(gm,v) end,600)
 local latest=v.ll:CurrentRevision()
 for i=#oldSnapshot,1,-1 do
-    v.ll.sync:receive("LootLadder053",oldSnapshot[i].msg,"GUILD","Master")
+    v.ll.sync:receive("LootLadder054",oldSnapshot[i].msg,"GUILD","Master")
 end
 assert(v.ll:CurrentRevision()==latest and same(gm,v))
 -- No peer takeover or offline officer mutation.
@@ -362,3 +362,62 @@ assert(o.ll:EndRaid(fullRaid))
 waitFor(newReady,600)
 assert(order(w,"0")=="Kite Leaf,Leader Moon,Other Lake,Frost Moon,Dawn Stone")
 print("PASS: full names through guild sync, remote add, owner authorization, award, merge and acknowledgement.")
+
+-- Dynamic remote officer's refresh is committed by the GM, including absent
+-- and guest fields, but the GM cannot report an unrelated raid for the owner.
+local ok,newMaster=g.ll:CreateLadder("Dynamic session")
+assert(ok)
+for _,n in ipairs({"A","B","C","D","E","F"}) do assert(g.ll:AddPlayer(newMaster,n)) end
+waitFor(newReady,600)
+local dynamicID=tostring(g.ll.db.nextLadderID)
+assert(o.ll:StartRaid(newMaster,{"B","C","D","Viewer Lake","Outside Guest"}))
+waitFor(newReady,600)
+assert(order(w,dynamicID)=="B,C,D")
+local guests=w.ll:GetLadder(dynamicID).raid.guests
+assert(guests[1].name=="Outside Guest" and guests[1].status=="pug")
+assert(guests[2].name=="Viewer Lake" and guests[2].status=="unranked")
+assert(not g.ll:RefreshRaidRoster(dynamicID,{"A","B"}))
+assert(not w.ll:RefreshRaidRoster(dynamicID,{"A","B"}))
+assert(o.ll:AwardPlayer(dynamicID,"B"))
+waitFor(newReady,600)
+assert(o.ll:ToggleFreeze(dynamicID,"C"))
+waitFor(newReady,600)
+-- Owner's GROUP_ROSTER_UPDATE schedules the same authoritative request.
+local actual={"D","A","Outside Guest"}
+function o.e.IsInRaid() return true end
+function o.e.GetRaidRosterInfo(i) return actual[i] end
+function o.e.GetNumGroupMembers() return #actual end
+o.ll:QueueRaidRosterRefresh()
+advance(3)
+o.ll:TickRaidRoster()
+assert(o.ll.sync.pending and o.ll.sync.pending.op=="RefreshRaidRoster")
+waitFor(newReady,600)
+assert(order(w,dynamicID)=="A,C,D,B")
+assert(w.ll:IsRaidAbsent(dynamicID,"B") and w.ll:IsRaidAbsent(dynamicID,"C"))
+assert(w.ll:IsFrozen(dynamicID,"B") and w.ll:IsFrozen(dynamicID,"C"))
+assert(o.ll:AwardPlayer(dynamicID,"A"))
+waitFor(newReady,600)
+assert(order(g,dynamicID)=="D,C,A,B" and order(w,dynamicID)=="D,C,A,B")
+-- GM rejects attempted charge of an absent player; no revision changes.
+local prior=g.ll:CurrentRevision()
+assert(o.ll:AwardPlayer(dynamicID,"B"))
+waitFor(newReady,600)
+assert(g.ll:CurrentRevision()==prior)
+actual={"A","B","C","D","E"}
+o.ll:QueueRaidRosterRefresh()
+advance(3);o.ll:TickRaidRoster()
+waitFor(newReady,600)
+assert(order(w,dynamicID)=="D,C,E,A,B")
+assert(not w.ll:IsFrozen(dynamicID,"B") and w.ll:IsFrozen(dynamicID,"C"))
+assert(#w.ll:GetLadder(dynamicID).raid.guests==0)
+-- Reloaded viewer receives a full snapshot containing current attendance.
+w.online=false
+local late=client("Viewer Lake")
+waitFor(function() return connected(late) and late.ll:CurrentRevision()==g.ll:CurrentRevision() end,600)
+assert(order(late,dynamicID)=="D,C,E,A,B" and late.ll:IsFrozen(dynamicID,"C"))
+w=late
+assert(o.ll:EndRaid(dynamicID))
+waitFor(newReady,600)
+assert(order(w,newMaster)=="C,D,E,F,B,A")
+assert(not w.ll:GetLadder(dynamicID))
+print("PASS: synchronized attendance, guests, late arrivals, remote owner-only refresh, absent award rejection, snapshot and merge.")

@@ -440,3 +440,65 @@ assert(table.concat(projected.players,",")=="Frost Moon,Dawn Stone")
 assert(projected.unlisted==1)
 UnitName=nativeUnitName
 print("PASS: Forever first/surname capture, full names, legacy formatting, ambiguous names and four-of-four master projection.")
+
+-- Dynamic attendance: event-driven refresh keeps departed slots frozen,
+-- never conflates absence and manual freeze, and inserts late arrivals.
+local ok,dynamic=LL:CreateLadder("Roster refresh test")
+assert(ok)
+for _,name in ipairs({"A","B","C","D","E","F"}) do assert(LL:AddPlayer(dynamic,name)) end
+assert(LL:ToggleFreeze(dynamic,"E")) -- master-frozen newcomer
+function GetNumGuildMembers() return 4 end
+local guildNames={"A","B","C","Guildfriend"}
+function GetGuildRosterInfo(i) return guildNames[i],"Members",9 end
+primary={[1]="B",[2]="C",[3]="D",[4]="Guildfriend",[5]="Puggy"}
+occupied={}
+reported=5
+local ok,activeID=LL:StartRaid(dynamic,assert(LL:CaptureRaidRoster()))
+assert(ok)
+local session=LL:GetLadder(activeID)
+assert(session.raid.guests[1].name=="Guildfriend" and session.raid.guests[1].status=="unranked")
+assert(session.raid.guests[2].name=="Puggy" and session.raid.guests[2].status=="pug")
+LL:RefreshUI()
+assert(findButton("Refresh Raid Roster") and not findButton("PUG Mode: OFF") and not findButton("PUG Mode: ON"))
+seq(activeID,"B,C,D")
+assert(LL:AwardPlayer(activeID,"B"))
+seq(activeID,"C,D,B")
+assert(LL:ToggleFreeze(activeID,"C"))
+-- Leave C and B; late arrivals A and E enter at projected priority.
+primary={[1]="D",[2]="A",[3]="E",[4]="Puggy"};reported=4
+LL:QueueRaidRosterRefresh()
+assert(LL:RaidRosterPending(activeID))
+clock=clock+3
+LL:TickRaidRoster()
+assert(not LL:RaidRosterPending(activeID))
+assert(LL:IsRaidAbsent(activeID,"B") and LL:IsRaidAbsent(activeID,"C"))
+assert(LL:IsFrozen(activeID,"B") and LL:IsFrozen(activeID,"C") and LL:IsFrozen(activeID,"E"))
+assert(not LL:ToggleFreeze(activeID,"B"))
+assert(not LL:AwardPlayer(activeID,"B"))
+assert(not LL:AwardPlayer(activeID,"Puggy"))
+seq(activeID,"A,C,D,E,B")
+assert(LL:AwardPlayer(activeID,"A"))
+seq(activeID,"D,C,A,E,B") -- absent and master-frozen slots stay fixed
+-- All return; B is eligible again, C remains manually frozen.
+primary={[1]="A",[2]="B",[3]="C",[4]="D",[5]="E"};reported=5
+LL:RefreshUI()
+click("Refresh Raid Roster")
+assert(not LL:IsRaidAbsent(activeID,"B") and not LL:IsFrozen(activeID,"B"))
+assert(not LL:IsRaidAbsent(activeID,"C") and LL:IsFrozen(activeID,"C"))
+assert(#LL:GetLadder(activeID).raid.guests==0)
+seq(activeID,"D,C,A,E,B")
+-- An incomplete capture must never auto-freeze anyone.
+primary={[1]="D"};reported=5
+LL:QueueRaidRosterRefresh();clock=clock+3;LL:TickRaidRoster()
+assert(LL:RaidRosterPending(activeID) and not LL:IsRaidAbsent(activeID,"A"))
+LL:RefreshUI()
+click("Refresh Raid Roster")
+assert(popup and popup.key=="LOOTLADDER_REFRESH_RAID")
+accept()
+assert(LL:IsRaidAbsent(activeID,"A") and LL:IsRaidAbsent(activeID,"B"))
+assert(not LL:RaidRosterPending(activeID))
+-- Merge charged winners even if they subsequently left; no other reorder.
+assert(LL:EndRaid(activeID))
+seq(dynamic,"C,D,F,B,E,A")
+assert(LL:IsFrozen(dynamic,"E") and not LL:IsFrozen(dynamic,"C"))
+print("PASS: automatic attendance, manual refresh, uncertain capture confirmation, separate guests, late arrivals, independent freezes, and departure-safe merge.")

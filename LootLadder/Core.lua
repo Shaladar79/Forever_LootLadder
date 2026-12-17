@@ -1,7 +1,7 @@
 -- Loot Ladder: named, ordered player lists.
 local addonName, LL = ...
 _G.LootLadder = LL
-LL.version = "0.5.3-alpha"
+LL.version = "0.5.4-alpha"
 
 local function clean(value)
     if type(value) ~= "string" then return nil end
@@ -93,7 +93,8 @@ end
 function LL:IsFrozen(id, player)
     local ladder = self:GetLadder(id)
     local index = self:FindPosition(id, player)
-    return ladder and index and ladder.frozen and ladder.frozen[ladder.players[index]:lower()] == true or false
+    return ladder and index and ((ladder.frozen and ladder.frozen[ladder.players[index]:lower()]==true)
+        or (ladder.raid and ladder.raid.absent and ladder.raid.absent[ladder.players[index]:lower()]==true)) or false
 end
 
 function LL:ToggleFreeze(id, player)
@@ -116,12 +117,14 @@ function LL:RotateList(ladder,player)
     local index
     for i,n in ipairs(ladder.players) do if n:lower()==player:lower() then index=i;break end end
     if not index then return false,"Player not found." end
-    local frozen=ladder.frozen or {}
+    local function frozen(key)
+        return (ladder.frozen and ladder.frozen[key]) or (ladder.raid and ladder.raid.absent and ladder.raid.absent[key])
+    end
     local winner=ladder.players[index]
-    if frozen[winner:lower()] then return false,"Unfreeze this player before awarding loot." end
+    if frozen(winner:lower()) then return false,"Player is frozen or absent and cannot receive ladder loot." end
     local slots,movable={},{}
     for i,name in ipairs(ladder.players) do
-        if not frozen[name:lower()] then
+        if not frozen(name:lower()) then
             slots[#slots+1]=i
             if i~=index then movable[#movable+1]=name end
         end
@@ -185,7 +188,7 @@ function LL:AwardPlayer(id, player, awardMode)
     local recipient = ladder.players[position]
     local ok, entry = self:RecordAward({
         recipient = recipient, ladderID = id, charge = true,
-        mode = awardMode or (self.db.settings.pugMode and "pug" or "guild"),
+        mode = awardMode or "guild",
         recipientIsGuild = true,
         note = "Manual ladder award; item not specified.",
     })
@@ -239,6 +242,7 @@ boot:RegisterEvent("PLAYER_GUILD_UPDATE")
 boot:RegisterEvent("GUILD_ROSTER_UPDATE")
 -- Older clients may not expose every event.
 pcall(boot.RegisterEvent,boot,"GUILD_RANKS_UPDATE")
+pcall(boot.RegisterEvent,boot,"GROUP_ROSTER_UPDATE")
 boot:SetScript("OnEvent",function(_,event,name)
     if event == "ADDON_LOADED" then
         if name ~= addonName then return end
@@ -249,6 +253,8 @@ boot:SetScript("OnEvent",function(_,event,name)
         if LL.InitializeSync then LL:InitializeSync();LL:RefreshUI() end
         LL:Print("Loaded. Type /lootladder to open the window.")
         boot:UnregisterEvent("ADDON_LOADED")
+    elseif event=="GROUP_ROSTER_UPDATE" then
+        if LL.QueueRaidRosterRefresh then LL:QueueRaidRosterRefresh();LL:RefreshUI() end
     elseif LootLadderDB and LL.db then
         if event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" then LL.loggedIn = true end
         if event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" or event == "PLAYER_GUILD_UPDATE" then
@@ -264,10 +270,7 @@ SlashCmdList.LOOTLADDER = function(message)
     message = (message or ""):match("^%s*(.-)%s*$")
     local cmd, rest = message:match("^(%S+)%s*(.*)$")
     if cmd == "pug" then
-        if rest ~= "on" and rest ~= "off" then LL:Print("Usage: /lootladder pug on|off"); return end
-        local ok,message = LL:SetPugMode(rest == "on")
-        if not ok then LL:Print(message) end
-        LL:RefreshUI()
+        LL:Print("PUG mode is temporarily disabled.")
     elseif cmd == "new" then
         local ok, result, pending = LL:CreateLadder(rest)
         if not ok or pending then LL:Print(result) end
@@ -289,7 +292,7 @@ SlashCmdList.LOOTLADDER = function(message)
         LL:DebugGuildData()
         if LL.SyncStatus then LL:Print(LL:SyncStatus()) end
     elseif cmd == "help" then
-        LL:Print("/lootladder | new NAME | add CHARACTER | pug on|off | launcher | sync | debug | raiddebug")
+        LL:Print("/lootladder | new NAME | add CHARACTER | launcher | sync | debug | raiddebug")
     else
         LL:ToggleUI()
     end

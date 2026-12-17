@@ -37,11 +37,14 @@ function LL:CheckLadderMutation(id,action,player)
         return true
     end
     if action=="manage" or action=="delete" or action=="move" then
-        return false,"Raid roster is fixed. Use End Raid / Merge to close this session."
+        return false,"Use Refresh Raid Roster to update attendance, or End Raid / Merge to close this session."
     end
     if action=="freeze" then
         local master=self.db.ladders[ladder.raid.masterID]
         local pos=self:FindPosition(id,player)
+        if pos and ladder.raid.absent and ladder.raid.absent[ladder.players[pos]:lower()] then
+            return false,"This player is absent and automatically frozen."
+        end
         if master and pos and master.frozen and master.frozen[ladder.players[pos]:lower()] then
             return false,"This player is frozen on the master ladder."
         end
@@ -223,7 +226,7 @@ end
 -- Filter the master order, never the roster order. Exact full names win.
 -- A unique legacy formatting match may omit the separating space or use a
 -- hyphen instead. Never guess a surname from just a first name.
-function LL:ProjectRaid(masterID,roster,diagnosticOnly)
+function LL:ProjectRaid(masterID,roster,diagnosticOnly,sessionID)
     local master=masterID and self.db.ladders[masterID]
     if not master or master.raid then return nil,"Select a master ladder." end
     if not self:ValidRaidRoster(roster) then return nil,"Invalid or incomplete raid roster." end
@@ -273,8 +276,8 @@ function LL:ProjectRaid(masterID,roster,diagnosticOnly)
         else unlisted[#unlisted+1]=n end
     end
     -- Do not let the same character compete on two open sessions of this master.
-    for _,l in pairs(self.db.ladders) do
-        if not diagnosticOnly and l.raid and l.raid.masterID==masterID then
+    for id,l in pairs(self.db.ladders) do
+        if id~=sessionID and not diagnosticOnly and l.raid and l.raid.masterID==masterID then
             for _,n in ipairs(l.players) do
                 if matched[n:lower()] then return nil,n.." is already in an active raid of this master." end
             end
@@ -288,8 +291,163 @@ function LL:ProjectRaid(masterID,roster,diagnosticOnly)
             if master.frozen and master.frozen[key] then frozen[key]=true end
         end
     end
-    if #players==0 then return nil,"No raid members were found on the selected master ladder." end
+    if #players==0 and not sessionID and not diagnosticOnly then return nil,"No raid members were found on the selected master ladder." end
     return {players=players,frozen=frozen,unlisted=#unlisted,unlistedNames=unlisted}
+end
+
+-- The authoritative client classifies unmatched roster names using its
+-- public guild roster. Missing/incomplete guild data is not proof of a PUG.
+function LL:ClassifyRaidGuests(unlisted)
+    local members,complete={},false
+    if self.context and not self.context.personal and type(GetNumGuildMembers)=="function"
+        and type(GetGuildRosterInfo)=="function" then
+        local count=GetNumGuildMembers()
+        if safe(count) and type(count)=="number" and count>=1 and count<=10000 and count==math.floor(count) then
+            complete=true
+            for i=1,count do
+                local ok,n=pcall(GetGuildRosterInfo,i)
+                n=ok and self:NormalizeCharacterName(n) or nil
+                if n then members[#members+1]=n else complete=false end
+            end
+        end
+    end
+    local guests={}
+    for _,name in ipairs(unlisted) do
+        local exact,matches=false,0
+        for _,n in ipairs(members) do
+            if n:lower()==name:lower() then exact=true end
+            if sameCharacter(n,name) then matches=matches+1 end
+        end
+        local status=(exact or matches==1) and "unranked" or (complete and matches==0 and "pug" or "unknown")
+        guests[#guests+1]={name=name,status=status}
+    end
+    table.sort(guests,function(a,b) return a.name:lower()<b.name:lower() end)
+    return guests
+end
+
+function LL:CanRefreshRaid(id,actor)
+    local l=id and self:GetLadder(id)
+    return l and l.raid and sameCharacter(l.raid.owner,actor or self:CharacterUnitName("player")) or false
+end
+
+function LL:IsRaidAbsent(id,player)
+    local l=id and self:GetLadder(id)
+    local pos=l and self:FindPosition(id,player)
+    return pos and l.raid and l.raid.absent and l.raid.absent[l.players[pos]:lower()]==true or false
+end
+
+-- Preserve every prior participant and all prior order/award history. New
+-- ranked arrivals enter according to the master with this raid's wins
+-- replayed. Existing participants are never reordered by a roster refresh.
+function LL:PreviewRaidRefresh(id,roster)
+    local l=id and self:GetLadder(id)
+    if not l or not l.raid then return nil,"Select an active raid ladder." end
+    local r=l.raid
+    local projected,msg=self:ProjectRaid(r.masterID,roster,false,id)
+    if not projected then return nil,msg end
+    local master=self.db.ladders[r.masterID]
+    local present,known,players,absent,frozen={}, {}, {}, {}, {}
+    for _,n in ipairs(projected.players) do present[n:lower()]=true end
+    for _,n in ipairs(l.players) do
+        local key=n:lower()
+        known[key]=true
+        players[#players+1]=n
+        if not present[key] then absent[key]=true end
+        if l.frozen and l.frozen[key] then frozen[key]=true end
+    end
+    local virtual={players={},frozen=master.frozen}
+    for i,n in ipairs(master.players) do virtual.players[i]=n end
+    for _,winner in ipairs(r.awards) do
+        local ok,why=self:RotateList(virtual,winner)
+        if not ok then return nil,"Could not calculate arrival priority: "..tostring(why) end
+    end
+    local rank={}
+    for i,n in ipairs(virtual.players) do rank[n:lower()]=i end
+    local arrivals=0
+    for _,n in ipairs(virtual.players) do
+        local key=n:lower()
+        if present[key] and not known[key] then
+            local slot=#players+1
+            for i,old in ipairs(players) do
+                if rank[old:lower()]>rank[key] then slot=i;break end
+            end
+            table.insert(players,slot,n)
+            if master.frozen and master.frozen[key] then frozen[key]=true end
+            arrivals=arrivals+1
+        end
+    end
+    local guests=self:ClassifyRaidGuests(projected.unlistedNames)
+    local oldAbsent,oldGuests=r.absent or {},r.guests or {}
+    local changed=arrivals>0 or #guests~=#oldGuests or r.absent==nil or r.guests==nil
+    for key in pairs(absent) do if not oldAbsent[key] then changed=true end end
+    for key in pairs(oldAbsent) do if not absent[key] then changed=true end end
+    for i,g in ipairs(guests) do
+        if not oldGuests[i] or oldGuests[i].name~=g.name or oldGuests[i].status~=g.status then changed=true end
+    end
+    return {players=players,frozen=frozen,absent=absent,guests=guests,changed=changed}
+end
+
+function LL:RefreshRaidRoster(id,roster)
+    if not self:Can("award") then return false,"Award permission is required to refresh a raid." end
+    local data,message=self:PreviewRaidRefresh(id,roster)
+    if not data then return false,message end
+    if not data.changed then return true,"Raid roster already current.","unchanged" end
+    local l=id and self:GetLadder(id)
+    l.players,l.frozen=data.players,data.frozen
+    l.raid.absent,l.raid.guests=data.absent,data.guests
+    return true,"Raid roster refreshed."
+end
+
+-- Only the local owner can report attendance; never substitute the GM's
+-- unrelated raid. Tracking is armed by Start Raid or an explicit refresh,
+-- and is intentionally not persisted across reload/disconnect.
+function LL:TrackLocalRaid(id)
+    if id and self:CanRefreshRaid(id) then
+        self.trackedRaid={id=id,scope=self:Scope()}
+    end
+end
+
+function LL:QueueRaidRosterRefresh()
+    local tracked=self.trackedRaid
+    if tracked and self:SameScope(tracked.scope) then
+        tracked.due=(GetTime and GetTime() or time())+2
+    end
+end
+
+function LL:RaidRosterPending(id)
+    local t=self.trackedRaid
+    if not self:CanRefreshRaid(id) then return false end
+    return not t or t.id~=id or not self:SameScope(t.scope) or t.due~=nil
+end
+
+function LL:TickRaidRoster()
+    local t=self.trackedRaid
+    if not t then return end
+    if not self:SameScope(t.scope) or not self:CanRefreshRaid(t.id) or not self:Can("award") then
+        self.trackedRaid=nil;return
+    end
+    local now=GetTime and GetTime() or time()
+    if not t.due or now<t.due then return end
+    if self.CanEditNow and not self:CanEditNow() then t.due=now+3;return end
+    local roster,warning=self:CaptureRaidRoster()
+    if not roster or warning then
+        -- A partial/secret/stale roster must not auto-freeze valid members.
+        -- An explicit refresh can confirm incomplete public data.
+        t.due=now+5;return
+    end
+    local preview,message=self:PreviewRaidRefresh(t.id,roster)
+    if not preview then
+        t.due=now+10
+        if t.problem~=message then self:Print(message);t.problem=message end
+        return
+    end
+    t.problem=nil
+    if not preview.changed then t.due=nil;self:RefreshUI();return end
+    local ok,detail,pending=self:RefreshRaidRoster(t.id,roster)
+    if not ok then t.due=now+5
+    elseif pending then t.due=now+3
+    else t.due=nil end
+    if ok then self:RefreshUI() end
 end
 
 function LL:StartRaid(masterID,roster,owner)
@@ -307,7 +465,7 @@ function LL:StartRaid(masterID,roster,owner)
     while used[name:lower()] do name=name.."*" end
     if #name>60 then return false,"Unable to name the raid session." end
     local session={name=name,players=projected.players,frozen=projected.frozen,
-        raid={masterID=masterID,owner=owner,awards={},awardCount=0}}
+        raid={masterID=masterID,owner=owner,awards={},awardCount=0,absent={},guests=self:ClassifyRaidGuests(projected.unlistedNames)}}
     self.db.nextLadderID=self.db.nextLadderID+1
     self.db.ladders[id]=session
     self.db.ladderOrder[#self.db.ladderOrder+1]=id
