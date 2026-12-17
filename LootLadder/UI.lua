@@ -446,10 +446,15 @@ function LL:InitializeUI()
             local projected,errorMessage=LL:ProjectRaid(id,roster)
             if not projected then LL:Print(errorMessage);return end
             data.roster=roster
+            if message then
+                LL:Print(message)
+                LL:Print("Detected raid: "..table.concat(roster,", "))
+            end
             if projected.unlisted>0 then
                 LL:Print("Not on this master (excluded): "..table.concat(projected.unlistedNames,", "))
             end
-            local summary=#projected.players.." matched; "..projected.unlisted.." not on master (excluded)."
+            local summary=#roster.." detected: "..#projected.players.." matched, "..projected.unlisted.." excluded."
+            if message then summary=summary.."\nReview the detected names in chat." end
             StaticPopup_Show("LOOTLADDER_START_RAID",l.name,summary,data)
         end
     end)

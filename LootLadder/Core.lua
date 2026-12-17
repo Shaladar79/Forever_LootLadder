@@ -1,7 +1,7 @@
 -- Loot Ladder: named, ordered player lists.
 local addonName, LL = ...
 _G.LootLadder = LL
-LL.version = "0.5.1-alpha"
+LL.version = "0.5.2-alpha"
 
 local function clean(value)
     if type(value) ~= "string" then return nil end
@@ -282,12 +282,14 @@ SlashCmdList.LOOTLADDER = function(message)
         LL:UpdateLauncher()
     elseif cmd == "sync" and LL.SyncNow then
         LL:SyncNow()
+    elseif cmd == "raiddebug" then
+        LL:DebugRaidRoster()
     elseif cmd == "debug" then
         LL:RetryGuildData()
         LL:DebugGuildData()
         if LL.SyncStatus then LL:Print(LL:SyncStatus()) end
     elseif cmd == "help" then
-        LL:Print("/lootladder | new NAME | add CHARACTER | pug on|off | launcher | sync | debug")
+        LL:Print("/lootladder | new NAME | add CHARACTER | pug on|off | launcher | sync | debug | raiddebug")
     else
         LL:ToggleUI()
     end

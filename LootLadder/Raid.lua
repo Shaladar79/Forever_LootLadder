@@ -56,31 +56,138 @@ function LL:CheckLadderMutation(id,action,player)
     return true
 end
 
--- Requester's actual raid, not the GM's raid. Iterate all raid slots because
--- the client may have holes. Fail closed if roster data is incomplete/secret.
+-- Some clients return empty/unknown placeholders for unoccupied raid slots
+-- and a group count which lags behind the roster. Never treat those slots as
+-- characters. Keep actual names (including offline roster members).
+local function rosterName(name)
+    if not safe(name) or type(name)~="string" then return nil end
+    name=name:match("^%s*(.-)%s*$"):gsub("%-+$","")
+    if not validName(name) then return nil end
+    local key=bare(name)
+    if not key then return nil end
+    local unknown=key=="unknown" or key=="unknownobject" or key=="unknownentity" or key=="unknownbeing"
+    if unknown then return nil end
+    for _,constant in ipairs({"UNKNOWN","UNKNOWNOBJECT","UNKNOWNENTITY","UNKNOWNBEING","UNKNOWNUNIT"}) do
+        local value=_G[constant]
+        if safe(value) and type(value)=="string" and key==value:lower() then return nil end
+    end
+    return name
+end
+
+local function raidUnitName(slot)
+    -- UnitExists prevents UnitName placeholders from being interpreted as
+    -- actual characters. GetRaidRosterInfo remains preferred for offline
+    -- members for whom an active unit token may not exist.
+    if type(UnitExists)~="function" or type(UnitName)~="function" then return nil end
+    local unit="raid"..slot
+    local exists=UnitExists(unit)
+    if not safe(exists) then return nil,true end
+    if not exists or exists==0 then return nil end
+    local name,realm=UnitName(unit)
+    if not safe(name) then return nil,true end
+    name=rosterName(name)
+    if name and not name:find("-",1,true) and safe(realm) and type(realm)=="string" and realm~="" then
+        -- Use a realm suffix only if exposed through the ordinary game API.
+        local qualified=rosterName(name.."-"..realm)
+        if qualified then name=qualified end
+    end
+    return name
+end
+
+-- Requester's actual raid, not the GM's raid. Scan all 40 slots because the
+-- client's roster can have holes. The reported count is a diagnostic, not
+-- an admission requirement: small/underfilled raids use the same path.
 function LL:CaptureRaidRoster()
     local inRaid=IsInRaid and IsInRaid()
     if not safe(inRaid) then return nil,"Raid roster is unavailable right now." end
-    if not inRaid or type(GetRaidRosterInfo)~="function" then
-        return nil,"Join a raid before starting a raid ladder."
+    if not inRaid then return nil,"Join a raid before starting a raid ladder." end
+    if type(GetRaidRosterInfo)~="function" and
+        (type(UnitExists)~="function" or type(UnitName)~="function") then
+        return nil,"Raid roster APIs are unavailable."
     end
     local roster,seen={},{}
+    local restricted=false
+    local function add(name)
+        if not name then return end
+        local key=name:lower()
+        if not seen[key] then
+            seen[key]=true;roster[#roster+1]=name
+        end
+    end
     for i=1,40 do
-        local name=GetRaidRosterInfo(i)
-        if not safe(name) then return nil,"Raid roster is unavailable right now." end
-        if name and name~="" then
-            if not validName(name) or seen[name:lower()] then return nil,"Raid roster is incomplete. Try again." end
-            seen[name:lower()]=true;roster[#roster+1]=name
+        local raw
+        if type(GetRaidRosterInfo)=="function" then
+            local ok,value=pcall(GetRaidRosterInfo,i)
+            if ok then raw=value end
+        end
+        if not safe(raw) then
+            -- Respect the game's secret-value restrictions. Do not try to
+            -- recover a restricted roster identity from another API.
+            restricted=true
+        else
+            local name=rosterName(raw)
+            if not name then
+                local blocked
+                name,blocked=raidUnitName(i)
+                if blocked then restricted=true end
+            end
+            add(name)
         end
     end
-    if GetNumGroupMembers then
-        local count=GetNumGroupMembers()
-        if not safe(count) or type(count)~="number" or count~=#roster then
-            return nil,"Raid roster is incomplete. Try again."
+    local count
+    if type(GetNumGroupMembers)=="function" then
+        local reported=GetNumGroupMembers()
+        if safe(reported) and type(reported)=="number" and reported>=0 and reported<=40 then count=reported end
+    end
+    -- A transient name may appear both qualified and unqualified. Retain
+    -- the qualified name, but never collapse two distinct realm-qualified
+    -- characters into one. Ambiguous bare aliases are omitted and flagged.
+    local qualified={}
+    for _,name in ipairs(roster) do
+        if name:find("-",1,true) then
+            local key=bare(name)
+            qualified[key]=(qualified[key] or 0)+1
         end
     end
-    if #roster==0 then return nil,"No raid members found." end
-    return roster
+    local ambiguous=false
+    for i=#roster,1,-1 do
+        local name=roster[i]
+        local aliases=not name:find("-",1,true) and qualified[bare(name)]
+        if aliases then
+            if aliases>1 then ambiguous=true end
+            seen[name:lower()]=nil
+            table.remove(roster,i)
+        end
+    end
+    -- IsInRaid proves the current character belongs to this raid. If a small
+    -- count mismatch remains after scanning, its own public name may be the
+    -- missing member. Never invent other members or read hidden realm IDs.
+    if not restricted and count and count>#roster and type(UnitName)=="function" and (#roster>0 or count==1) then
+        local player=rosterName(UnitName("player"))
+        local found=false
+        if player then
+            for _,name in ipairs(roster) do if sameCharacter(name,player) then found=true;break end end
+            if not found then add(player) end
+        end
+    end
+    if #roster==0 then
+        return nil,restricted and "Raid names are restricted right now. Try again outside the encounter."
+            or "No raid member names are available yet. Try again."
+    end
+    local warning
+    if restricted then warning="Some raid names are restricted; review the detected names before confirming."
+    elseif ambiguous then warning="Some raid names were ambiguous; review the detected names before confirming."
+    elseif count and count~=#roster then
+        warning="Game reports "..count.." raid members; detected "..#roster..". Review the detected names before confirming."
+    end
+    return roster,warning
+end
+
+function LL:DebugRaidRoster()
+    local roster,warning=self:CaptureRaidRoster()
+    if not roster then self:Print(warning);return end
+    self:Print("Raid roster: "..#roster.." detected: "..table.concat(roster,", "))
+    if warning then self:Print(warning) end
 end
 
 function LL:ValidRaidRoster(roster)

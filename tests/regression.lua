@@ -325,3 +325,77 @@ assert(LL:RemovePlayer("0","PermanentRaider"))
 LL:RefreshGuildContext()
 assert(LL.db.ladderOrder[1]=="0" and not LL:RemoveLadder("0"))
 print("PASS: built-in first tab and selection, GM deletion blocked, duplicate name rejected, normal player operations retained.")
+
+-- Forever small raids: empty slots may report nil, "", Unknown, numbers,
+-- or duplicate names. Count is only advisory, and actual unit names recover
+-- missing roster entries. All sizes from one to forty use the same path.
+local reported,occupied,primary,secret = 0,{}, {}, {}
+local nativeUnitName=UnitName
+function UnitExists(unit) return occupied[unit]~=nil end
+function UnitName(unit)
+    if unit=="player" then return occupied.raid1 or "A" end
+    return occupied[unit] or "Unknown"
+end
+function GetRaidRosterInfo(i) return primary[i] end
+function GetNumGroupMembers() return reported end
+function issecretvalue(v) return v==secret end
+for n=1,40 do
+    primary,occupied={},{}
+    reported=n
+    for i=1,40 do
+        if i<=n then
+            occupied["raid"..i]="Raider"..i
+            if i%2==1 then primary[i]="Raider"..i.."-" end
+        elseif i%3==0 then primary[i]="Unknown"
+        elseif i%3==1 then primary[i]=0
+        else primary[i]="" end
+    end
+    local found,warning=LL:CaptureRaidRoster()
+    assert(found and #found==n and not warning,"Failed raid size "..n)
+    assert(LL:ValidRaidRoster(found))
+end
+-- Four-member sparse roster; mismatch previously rejected the entire raid.
+primary={[1]="A-",[3]="Unknown",[7]="C",[28]="D",[35]="a",[39]=0}
+occupied={raid1="A",raid3="B",raid7="C",raid28="D"}
+reported=40
+local captured,warning=LL:CaptureRaidRoster()
+assert(#captured==4 and warning and table.concat(captured,",")=="A,B,C,D")
+reported=0
+captured,warning=LL:CaptureRaidRoster()
+assert(#captured==4 and warning)
+-- Nonsecret known names remain available; secret roster identity itself is
+-- not recovered through fallback. Confirming a partial capture is explicit.
+primary[3]=secret
+reported=4
+captured,warning=LL:CaptureRaidRoster()
+assert(#captured==3 and warning and not table.concat(captured,","):find("B",1,true))
+primary[3]="Unknown"
+-- Actual Start Raid popup works with only four people despite stale count.
+reported=40
+assert(LL:SelectLadder("0"))
+for _,name in ipairs({"A","B","C","D","E"}) do assert(LL:AddPlayer("0",name)) end
+LL:RefreshUI()
+click("Start Raid")
+assert(popup and popup.key=="LOOTLADDER_START_RAID")
+assert(#popup.data.roster==4)
+accept()
+local four=LL.db.settings.selectedLadder
+assert(four~="0" and LL:GetLadder(four).raid.masterID=="0")
+seq(four,"A,B,C,D")
+assert(LL:EndRaid(four))
+seq("0","A,B,C,D,E")
+-- A one-member raid can still be captured when the only roster API entry
+-- is not ready; IsInRaid and the count verify the player's participation.
+primary,occupied={},{}
+reported=1
+captured=assert(LL:CaptureRaidRoster())
+assert(#captured==1 and captured[1]=="A")
+-- Not in a raid and zero usable names still fail safely.
+function IsInRaid() return false end
+assert(not LL:CaptureRaidRoster())
+function IsInRaid() return true end
+reported=4
+assert(not LL:CaptureRaidRoster())
+UnitName=nativeUnitName
+issecretvalue=nil
+print("PASS: roster sizes 1-40, sparse 4-member raid with stale counts, placeholder/duplicate filtering, fallback, secret restrictions, real start/merge UI.")
