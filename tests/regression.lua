@@ -612,3 +612,48 @@ local i=#LL.db.history
 assert(LL:ToggleFreeze(personal,"Two"))
 assert(not LL:UndoAward(i))
 print("PASS: personal scope undo and stale mutation safety.")
+
+-- Clear testing history is scoped, requires confirmation and must not move
+-- a single player or remove freezes. Old undo metadata is discarded.
+local personalOrder=table.concat(LL:GetLadder(personal).players,",")
+local personalHistory=#LL.db.history
+assert(personalHistory>0)
+LL:RefreshUI()
+click("Loot History")
+assert(LootLadderHistoryFrame:IsShown())
+click("Clear Loot History")
+assert(popup.key=="LOOTLADDER_CLEAR_HISTORY")
+assert(#LL.db.history==personalHistory)
+accept()
+assert(#LL.db.history==0)
+seq(personal,personalOrder)
+assert(LL:IsFrozen(personal,"Two"))
+assert(not findButton("Clear Loot History").enabled)
+assert(not LL:ClearLootHistory())
+-- Switch back to guild: personal clear must not have touched this scope.
+guilded=true
+identity("Latch Key Kids","Members",9)
+assert(#LL.db.history>0 and not LL:CanClearLootHistory() and not LL:ClearLootHistory())
+LL:RefreshUI()
+click("Loot History")
+assert(not findButton("Clear Loot History"))
+identity("Latch Key Kids","GM",0)
+local count=#LL.db.history
+local ok,open=LL:StartRaid(audit,{"A","B","D"})
+assert(ok)
+assert(not LL:ClearLootHistory() and #LL.db.history==count)
+assert(LL:EndRaid(open))
+LL:RefreshUI();click("Loot History");click("Clear Loot History")
+assert(LL:ToggleFreeze(audit,"A"))
+accept() -- stale confirmation
+assert(#LL.db.history==count)
+LL:RefreshUI();click("Clear Loot History")
+local orderBefore=table.concat(LL:GetLadder(audit).players,",")
+local countLadders=#LL.db.ladderOrder
+local freezeBefore=LL:IsFrozen(audit,"A")
+accept()
+assert(#LL.db.history==0 and #LL.db.ladderOrder==countLadders)
+seq(audit,orderBefore)
+assert(LL:IsFrozen(audit,"A")==freezeBefore and LL:IsFrozen(audit,"C"))
+assert(not LL:UndoAward(count))
+print("PASS: personal and GM clear confirmation, per-scope isolation, member/active-raid refusal, stale confirmation, preserved priority/freeze.")

@@ -16,7 +16,7 @@ local raidButton, raidInfo, raidRefreshButton, guestHeading
 local guestRows={}
 local awardFrame, awardEdit, awardCharge, awardDetails, awardPreview, awardError, awardConfirm
 local awardData
-local historyFrame, historyButton, historyContent, historyFilter, historyPageText, historyNewer, historyOlder, historyUndo, historyHint, historyEmpty
+local historyFrame, historyButton, historyContent, historyFilter, historyPageText, historyNewer, historyOlder, historyUndo, historyHint, historyEmpty, historyClear
 local historyRows,historyIndices={},{}
 local historyPage,historySelectedOnly=1,false
 local HISTORY_PAGE=7
@@ -153,6 +153,9 @@ function LL:RefreshLootHistory()
             if i==#history then latestVisible=true end
         else row.link=nil;row:Hide() end
     end
+    showControl(historyClear,self:CanManageLootHistory())
+    local canClear=self:CanClearLootHistory()
+    historyClear:SetEnabled(canClear and self:CanEditNow()==true)
     showControl(historyUndo,self:Can("award"))
     local can,why=self:CanUndoAward(#history)
     historyUndo:SetEnabled(latestVisible and can and self:CanEditNow()==true)
@@ -161,6 +164,11 @@ function LL:RefreshLootHistory()
         if can and latestVisible then hint="Undo available for the latest award."
         elseif not latestVisible then hint="Show the newest award to undo it."
         else hint=why or "Undo unavailable." end
+    end
+    if self:CanManageLootHistory() and not canClear then
+        for _,l in pairs(self.db.ladders) do
+            if l.raid then hint="End and merge all active raids before clearing history.";break end
+        end
     end
     historyHint:SetText(hint)
 end
@@ -242,6 +250,22 @@ local function initializeLootWindows()
     historyOlder=button(historyFrame,"Older",90,25);historyOlder:SetPoint("LEFT",historyNewer,"RIGHT",6,0)
     historyNewer:SetScript("OnClick",function() historyPage=historyPage-1;LL:RefreshLootHistory() end)
     historyOlder:SetScript("OnClick",function() historyPage=historyPage+1;LL:RefreshLootHistory() end)
+    historyClear=button(historyFrame,"Clear Loot History",145,25)
+    historyClear:SetPoint("LEFT",historyOlder,"RIGHT",6,0)
+    historyClear:SetScript("OnClick",function()
+        local ok,message=LL:CanClearLootHistory()
+        if not ok or not LL:CanEditNow() then LL:Print(message or "Wait for sync.");return end
+        StaticPopup_Show("LOOTLADDER_CLEAR_HISTORY",tostring(#LL.db.history),nil,{scope=LL:Scope(),rev=LL:CurrentRevision()})
+    end)
+    historyClear:SetScript("OnEnter",function(self)
+        if GameTooltip then
+            local ok,why=LL:CanClearLootHistory()
+            GameTooltip:SetOwner(self,"ANCHOR_TOP")
+            GameTooltip:SetText(ok and "Permanently clear all loot history for testing. Ladder positions are unchanged." or (why or "Clear loot history."),1,1,1,true)
+            GameTooltip:Show()
+        end
+    end)
+    historyClear:SetScript("OnLeave",function() if GameTooltip then GameTooltip:Hide() end end)
     historyUndo=button(historyFrame,"Undo Award",135,25);historyUndo:SetPoint("BOTTOMRIGHT",-20,14)
     historyUndo:SetScript("OnClick",function()
         local i=#LL.db.history;local can=LL:CanUndoAward(i)
@@ -846,6 +870,21 @@ function LL:InitializeUI()
             if LL.SameRevision and not LL:SameRevision(data.rev) then LL:Print("Ladder changed; retry.");return end
             local ok,message = LL:RemoveLadder(data.id)
             LL:Print(message)
+            LL:RefreshUI()
+        end,
+        timeout=0,whileDead=true,hideOnEscape=true,preferredIndex=3,
+    }
+
+    StaticPopupDialogs["LOOTLADDER_CLEAR_HISTORY"]={
+        text="Permanently clear all %s loot history records for this guild or personal scope?\n\nThis affects every ladder, including hidden history filters. Ladder positions and freezes stay unchanged. This cannot be undone.",
+        button1="Clear History",button2="Cancel",
+        OnAccept=function(self,data)
+            data=data or self.data
+            if not data or not LL:SameScope(data.scope) or not LL:SameRevision(data.rev) then
+                LL:Print("History changed; reopen Clear Loot History.");return
+            end
+            local ok,message=LL:ClearLootHistory()
+            LL:Print(message or (ok and "History cleared." or "Clear failed."))
             LL:RefreshUI()
         end,
         timeout=0,whileDead=true,hideOnEscape=true,preferredIndex=3,

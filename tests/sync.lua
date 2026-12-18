@@ -477,3 +477,34 @@ waitFor(function() return connected(auditViewer) and auditViewer.ll:CurrentRevis
 assert(auditViewer.ll.db.history[index].undone and auditViewer.ll.db.history[noCharge].undone)
 assert(order(auditViewer,audit)=="A,E,C,B,D")
 print("PASS: item-linked guild requests, non-charge delta, remote and GM undo, unauthorized rejection, repeated raid winner rollback, fresh audit snapshot.")
+
+-- A clear is GM-only and uses the existing full snapshot format, including
+-- for offline clients who reconnect and for the previous protocol build.
+local function clearReady(c) return connected(c) and c.ll:CurrentRevision()==g.ll:CurrentRevision() end
+waitFor(function() return clearReady(o) and clearReady(other) and clearReady(auditViewer) end,1000)
+assert(not o.ll:ClearLootHistory() and not auditViewer.ll:ClearLootHistory())
+local count=#g.ll.db.history
+assert(count>0)
+local ok,open=g.ll:StartRaid(audit,{"A","B"})
+assert(ok)
+assert(not g.ll:ClearLootHistory() and #g.ll.db.history==count)
+assert(g.ll:EndRaid(open))
+waitFor(function() return clearReady(o) and clearReady(other) and clearReady(auditViewer) end,1000)
+other.online=false
+local orderBefore=order(g,audit)
+local rev=g.ll:CurrentRevision()
+assert(g.ll:ClearLootHistory())
+assert(#g.ll.db.history==0 and g.ll:CurrentRevision()==rev+1)
+assert(g.ll.sync.snapshotWanted)
+waitFor(function() return clearReady(o) and clearReady(auditViewer) end,1800)
+assert(#o.ll.db.history==0 and #auditViewer.ll.db.history==0)
+assert(order(o,audit)==orderBefore and order(auditViewer,audit)==orderBefore)
+assert(auditViewer.ll:IsFrozen(audit,"C"))
+other.online=true
+waitFor(function() return clearReady(other) end,1800)
+assert(#other.ll.db.history==0 and order(other,audit)==orderBefore)
+assert(o.ll:AwardPlayer(audit,"A",item,false))
+waitFor(function() return clearReady(o) and clearReady(auditViewer) and not o.ll.sync.pending and #g.ll.db.history==1 end,1200)
+assert(#auditViewer.ll.db.history==1 and auditViewer.ll.db.history[1].itemID==19019)
+assert(order(auditViewer,audit)==orderBefore)
+print("PASS: GM-only clear snapshot, active-raid refusal, offline catchup, preserved ladder state, new awards after reset.")

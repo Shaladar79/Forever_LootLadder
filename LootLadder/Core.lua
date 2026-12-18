@@ -1,7 +1,7 @@
 -- Loot Ladder: named, ordered player lists.
 local addonName, LL = ...
 _G.LootLadder = LL
-LL.version = "0.5.5-alpha"
+LL.version = "0.5.6-alpha"
 
 local function clean(value)
     if type(value) ~= "string" then return nil end
@@ -311,6 +311,29 @@ end
 function LL:UndoAward(index,actor,stamp)
     if not self:Can("award") then return false,"Award permission required." end
     return self:UndoAwardState(self.db.ladders,self.db.history,index,self:CurrentRevision(),actor,stamp)
+end
+
+-- Testing-only reset: delete the current scope's audit entries, never the
+-- ladder order, freezes, or charged-winner state of an open raid.
+function LL:CanManageLootHistory()
+    return self:Can("permissions") or (self.context and self.context.personal and self:Can("award")) or false
+end
+
+function LL:CanClearLootHistory()
+    if not self:CanManageLootHistory() then return false,"Only the guild master or personal-mode owner can clear history." end
+    for _,ladder in pairs(self.db.ladders) do
+        if ladder.raid then return false,"End and merge all active raids before clearing loot history." end
+    end
+    if #self.db.history==0 then return false,"Loot history is already empty." end
+    return true
+end
+
+function LL:ClearLootHistory()
+    local ok,message=self:CanClearLootHistory()
+    if not ok then return false,message end
+    local count=#self.db.history
+    self.db.history={}
+    return true,"Cleared "..count.." loot history records. Ladder positions are unchanged."
 end
 
 function LL:Print(message)

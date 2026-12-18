@@ -1,10 +1,10 @@
 # Loot Ladder — WoW: Forever
 
-**Version 0.5.5-alpha:** item-linked manual awards, no-rotation exceptions, paginated loot history, and revision-safe undo; live raid-roster refresh, automatic absence freezes, late-arrival insertion, separate unranked/PUG roster, and removal of PUG Mode control; Forever full-name matching and raid diagnostics, small/underfilled raid roster capture fix, permanent built-in Master Ladder, raid-session ladders and deferred master merges, guild synchronization, rank permissions, named ladders, manual awards, freeze and removal. No automatic loot delivery, automated eligibility, or PUG roll handling yet.
+**Version 0.5.6-alpha:** GM-only clear loot history for testing; item-linked manual awards, no-rotation exceptions, paginated loot history, and revision-safe undo; live raid-roster refresh, automatic absence freezes, late-arrival insertion, separate unranked/PUG roster, and removal of PUG Mode control; Forever full-name matching and raid diagnostics, small/underfilled raid roster capture fix, permanent built-in Master Ladder, raid-session ladders and deferred master merges, guild synchronization, rank permissions, named ladders, manual awards, freeze and removal. No automatic loot delivery, automated eligibility, or PUG roll handling yet.
 
 ## Installation
 
-Download the repository ZIP, extract the inner LootLadder directory into the client's Interface/AddOns folder, and restart WoW: Forever. Enable Loot Ladder in AddOns. Target interface: 16001. Keep WTF/SavedVariables intact. 0.5.5-alpha uses protocol 6 to synchronize linked items, exception awards and undo history. All testers must update together; older releases cannot synchronize with 0.5.5-alpha. Existing SavedVariables, named ladders, active raid sessions and history are retained.
+Download the repository ZIP, extract the inner LootLadder directory into the client's Interface/AddOns folder, and restart WoW: Forever. Enable Loot Ladder in AddOns. Target interface: 16001. Keep WTF/SavedVariables intact. 0.5.6-alpha retains protocol 6 and can synchronize with 0.5.5-alpha; the GM needs 0.5.6-alpha for the new clear button. Clearing uses the existing full snapshot format. Releases older than 0.5.5-alpha remain incompatible. Existing SavedVariables, named ladders, active raid sessions and history are retained.
 
 ## Guild access and setup
 
@@ -52,6 +52,8 @@ Click **Loot History** to see newest awards first, with item, recipient, ladder/
 
 **Undo Award** is intentionally safe and single-step. Only the guild master, the original awarding officer with Award permission (and session ownership where applicable), or the personal-mode owner can undo the very latest award. It must still be the last committed change in the entire scope, and its original ladder must remain intact. Undo cannot be chained through old awards, performed after another mutation or raid merge, or used on records from before this version. If valid, the exact rotation is reversed across unfrozen slots, prior raid winning order/count is restored, and the history entry is marked Undone with actor and timestamp; a no-rotation undo only marks the history record. It never reverses an in-game item transfer. Undo and awards synchronize through the GM.
 
+**Clear Loot History** is a testing-only button available to the GM (or personal-mode owner). End/merge every active raid before clearing. Confirm the permanent removal of all history in the current guild or personal scope, regardless of the history filter. Ladder positions, freezes, permissions and other scopes remain intact. The clear increments the revision and publishes a full guild snapshot; old undo records are removed. This does not reverse any awards or item transfers.
+
 ## Manage ladders
 
 New Ladder creates a named independent list. Select a ladder using the buttons along the top; Add Player appends a character. Award Loot opens the item-linked award form. By default it rotates the recipient to the lowest unfrozen slot while other eligible positions advance; uncheck the rotation option for exceptions. Frozen characters remain in their exact slots during awards, and cannot be awarded manually until unfrozen. X removes an individual after confirmation. Remove Ladder confirms permanent deletion of a selected additional list and its freeze data (never the built-in Master Ladder), selects another list if available, and preserves award history. Manual awards store the item link/ID when provided, character, ladder or raid session, positions, time, and requesting character. They never physically deliver an item.
@@ -62,7 +64,7 @@ Optional commands: /lootladder new NAME, /lootladder add CHARACTER, /lootladder 
 
 ## Test with two or more accounts
 
-1. Install 0.5.5-alpha on the GM and a normal guild member (and preferably a Raid Leader or Lootmaster).
+1. Install 0.5.6-alpha on the GM and a normal guild member (and preferably a Raid Leader or Lootmaster).
 2. On the GM, open Loot Ladder and verify the existing lists. Open Settings to review permissions; keep the character online.
 3. On the member, open Loot Ladder, press Sync if needed, and wait for Synced. Compare ladder positions and freeze status.
 4. GM creates a test ladder, adds test names, freezes a player, awards another, and removes the test ladder. Confirm every operation reaches the member.
@@ -71,7 +73,8 @@ Optional commands: /lootladder new NAME, /lootladder add CHARACTER, /lootladder 
 7. Convert a group to raid, choose a master, Start Raid, verify master-filtered relative order and unlisted exclusions, award loot and check the master is unchanged. End Raid / Merge and check only winners rotate. Have a second officer test their own disjoint raid session while the GM stays online.
 8. With a session open, remove a ranked player, invite a different ranked player and a PUG. Verify frozen absent slot, late arrival, separate guest list, return/unfreeze, manual freeze retention, and synced views. Test refreshing manually after a reload.
 9. Try a linked charged award, check Loot History, undo it immediately, then log a linked recipe without rotating. Test a remote officer and verify both audit entries across clients. Check that an intervening change disables undo, and that a raid merge ignores undone/no-charge awards.
-10. If it fails, use /lootladder debug on both clients and report the displayed guild/rank, revision/status, and any Lua errors.
+10. On a test copy, clear history after closing all raid sessions. Verify that all ladder positions and freezes remain unchanged, synchronized viewers have an empty history, and a new award is recorded normally.
+11. If it fails, use /lootladder debug on both clients and report the displayed guild/rank, revision/status, and any Lua errors.
 
 ## Next
 

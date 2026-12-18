@@ -354,7 +354,7 @@ end
 local raw={}
 local actions={CreateLadder="create",RemoveLadder="delete",AddPlayer="manage",
     RemovePlayer="manage",ToggleFreeze="freeze",AwardPlayer="award",
-    MoveToBottom="award",RecordAward="award",SetRankPermission="permissions",StartRaid="award",EndRaid="award",RefreshRaidRoster="award",UndoAward="award"}
+    MoveToBottom="award",RecordAward="award",SetRankPermission="permissions",StartRaid="award",EndRaid="award",RefreshRaidRoster="award",UndoAward="award",ClearLootHistory="award"}
 local public={CreateLadder=true,RemoveLadder=true,AddPlayer=true,RemovePlayer=true,
     ToggleFreeze=true,AwardPlayer=true,StartRaid=true,EndRaid=true,RefreshRaidRoster=true,UndoAward=true}
 local nesting=0
@@ -529,8 +529,14 @@ local function commit(op,args,actor,remote)
         if op=="AwardPlayer" then h.awardRevision=revision(LL.db) end
     end
     if LL.context and not LL.context.personal then
-        local patch=makePatch(op,args,result,before)
-        if not S:enqueue("D",patch) then S.snapshotWanted=true end
+        if op=="ClearLootHistory" then
+            -- Publish the existing snapshot format so older 0.5.5 viewers
+            -- also receive the reset. There is no new remote request opcode.
+            S.snapshotWanted=true
+        else
+            local patch=makePatch(op,args,result,before)
+            if not S:enqueue("D",patch) then S.snapshotWanted=true end
+        end
     end
     return true,result
 end
@@ -551,6 +557,10 @@ for op,action in pairs(actions) do
         if nesting>0 then return raw[name](self,...) end
         S:context()
         if not self:Can(required) then return false,"You do not have permission for this action." end
+        if name=="ClearLootHistory" then
+            local allowed,message=self:CanClearLootHistory()
+            if not allowed then return false,message end
+        end
         local args={n=select("#",...),...}
         -- Resolve selected list locally; the GM may have a different tab open.
         if name=="AddPlayer" or name=="RemovePlayer" or name=="ToggleFreeze" or name=="MoveToBottom" then
