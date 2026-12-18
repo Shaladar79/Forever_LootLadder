@@ -1,7 +1,7 @@
--- Guild-only synchronization, protocol 8. Exactly one designated writer.
+-- Guild-only synchronization, protocol 9. Exactly one designated writer.
 -- Durable explicit handoffs, never automatic timeout-based promotion.
 local addonName, LL = ...
-local PREFIX, VERSION = "LootLadder060", "8"
+local PREFIX, VERSION = "LootLadder061", "9"
 local CHUNK, MAX_BYTES, MAX_PARTS = 180, 240000, 1400
 local MAX_QUEUE, MAX_INCOMING = 2400, 32
 local unpack = unpack or table.unpack
@@ -450,10 +450,10 @@ end
 -- changes. Use compact deltas (explicit edits, history append, permission map)
 -- and a full snapshot for initial sync/recovery.
 local raw={}
-local actions={CreateLadder="create",RemoveLadder="delete",AddPlayer="manage",
+local actions={CreateLadder="create",RemoveLadder="delete",AddPlayer="manage",ImportGuildRoster="manage",
     RemovePlayer="manage",RenamePlayer="manage",ToggleFreeze="freeze",AwardPlayer="award",
     MoveToBottom="award",RecordAward="award",SetRankPermission="permissions",StartRaid="award",EndRaid="award",RefreshRaidRoster="award",UndoAward="award",ClearLootHistory="award"}
-local public={CreateLadder=true,RemoveLadder=true,AddPlayer=true,RemovePlayer=true,RenamePlayer=true,
+local public={CreateLadder=true,RemoveLadder=true,AddPlayer=true,ImportGuildRoster=true,RemovePlayer=true,RenamePlayer=true,
     ToggleFreeze=true,AwardPlayer=true,StartRaid=true,EndRaid=true,RefreshRaidRoster=true,UndoAward=true}
 local nesting=0
 local function makePatch(op,args,result,beforeHistory)
@@ -472,6 +472,8 @@ local function makePatch(op,args,result,beforeHistory)
         p.id=args[1]
     elseif op=="AddPlayer" then
         p.id=args[1];p.player=LL.db.ladders[p.id].players[#LL.db.ladders[p.id].players]
+    elseif op=="ImportGuildRoster" then
+        p.id=args[1];p.names=result
     elseif op=="RenamePlayer" then
         p.id=args[1];p.player=args[2];p.newName=args[3]
     elseif op=="RemovePlayer" then
@@ -504,6 +506,9 @@ local function applyPatch(data,p)
         if not integer(p.historyIndex,1,#data.history) or not LL:ValidCharacterName(p.undoneBy)
             or not integer(p.undoneAt,0,99999999999) or p.history~=nil then return false end
         return LL:UndoAwardState(data.ladders,data.history,p.historyIndex,p.rev-1,p.undoneBy,p.undoneAt)
+    elseif op=="ImportGuildRoster" then
+        if p.history~=nil then return false end
+        return LL:AppendGuildImportState(data.ladders,id,p.names)
     elseif op=="RenamePlayer" then
         if type(id)~="string" or not LL:ValidCharacterName(player) or not LL:ValidCharacterName(p.newName) then return false end
         return LL:RenamePlayerState(data.ladders,data.history,id,player,p.newName)
@@ -590,7 +595,7 @@ local function sessionTarget(op,args)
     if op=="UndoAward" then local h=LL.db.history[args[1]];return h and h.ladderID end
     if op=="RecordAward" then return type(args[1])=="table" and (args[1].ladderID or LL.db.settings.selectedLadder) end
     if op=="AwardPlayer" or op=="ToggleFreeze" or op=="EndRaid" or op=="MoveToBottom"
-        or op=="AddPlayer" or op=="RemovePlayer" or op=="RenamePlayer" or op=="RemoveLadder" or op=="RefreshRaidRoster" then return args[1] end
+        or op=="AddPlayer" or op=="ImportGuildRoster" or op=="RemovePlayer" or op=="RenamePlayer" or op=="RemoveLadder" or op=="RefreshRaidRoster" then return args[1] end
 end
 local function mayOperate(op,args,actor,override)
     if op=="UndoAward" then return LL:CanUndoAward(args[1],actor,override) end
@@ -649,7 +654,8 @@ function S:request(op,args)
     local id=tostring(time()).."."..tostring(math.floor(clock()*1000)).."."..tostring(self.counter+1)
     local packet={op=op,args=args,rev=revision(LL.db),req=id}
     if not self:enqueue("R",packet) then return false,"Unable to send request." end
-    self.pending={id=id,when=clock(),op=op,targetID=args[1]}
+    self.pending={id=id,when=clock(),op=op,targetID=args[1],
+        timeout=op=="ImportGuildRoster" and math.min(1800,90+args[4]*3) or 90}
     return true,"Request sent to sync host; waiting for confirmation.","pending"
 end
 for op,action in pairs(actions) do
@@ -668,12 +674,18 @@ for op,action in pairs(actions) do
         end
         local args={n=select("#",...),...}
         -- Resolve selected list locally; the GM may have a different tab open.
-        if name=="AddPlayer" or name=="RemovePlayer" or name=="RenamePlayer" or name=="ToggleFreeze" or name=="MoveToBottom" then
+        if name=="AddPlayer" or name=="ImportGuildRoster" or name=="RemovePlayer" or name=="RenamePlayer" or name=="ToggleFreeze" or name=="MoveToBottom" then
             args[1]=args[1] or self.db.settings.selectedLadder
         end
         if name=="AddPlayer" then
             args[2]=self:NormalizeCharacterName(args[2])
             if not args[2] then return false,"Enter a valid character name (first and surname)." end
+        end
+        if name=="ImportGuildRoster" then
+            if self.context.personal or not self:ValidGuildImportRange(args[2],args[3])
+                or not integer(args[4],1,1000) or type(args[5])~="string" or #args[5]>24
+                or not args[5]:match("^%d+%.%d+$") then return false,"Review a valid guild import preview first." end
+            args.n=5
         end
         if name=="RenamePlayer" then
             args[2]=self:NormalizeCharacterName(args[2]);args[3]=self:NormalizeCharacterName(args[3]);args.n=3
@@ -719,7 +731,7 @@ local function validRequest(p)
         or not stringOK(p.req,80) or not integer(p.rev,0,2147483646) then return false end
     local a=p.args
     local count=p.op=="CreateLadder" or p.op=="RemoveLadder" or p.op=="EndRaid" or p.op=="UndoAward"
-    count=count and 1 or (p.op=="AwardPlayer" and 4 or ((p.op=="StartRaid" or p.op=="RenamePlayer") and 3 or 2))
+    count=count and 1 or (p.op=="ImportGuildRoster" and 5 or (p.op=="AwardPlayer" and 4 or ((p.op=="StartRaid" or p.op=="RenamePlayer") and 3 or 2)))
     if a.n~=count then return false end
     for k in pairs(a) do if k~="n" and not integer(k,1,count) then return false end end
     if p.op=="UndoAward" then return integer(a[1],1,20000) end
@@ -730,6 +742,10 @@ local function validRequest(p)
             and (a[3]=="" or LL:ResolveRaidLeader(a[2],a[3])~=nil)
     end
     if p.op=="RefreshRaidRoster" then return LL:ValidRaidRoster(a[2]) end
+    if p.op=="ImportGuildRoster" then
+        return LL:ValidGuildImportRange(a[2],a[3]) and integer(a[4],1,1000)
+            and type(a[5])=="string" and #a[5]<=24 and a[5]:match("^%d+%.%d+$")~=nil
+    end
     if count>=2 and (not LL:ValidCharacterName(a[2])) then return false end
     if p.op=="RenamePlayer" then return LL:ValidCharacterName(a[3]) end
     if p.op=="AwardPlayer" then
@@ -759,7 +775,9 @@ function S:handleRequest(p,sender,member)
         if selected and LL.db.ladders[selected] then LL.db.settings.selectedLadder=selected end
     end
     local created=ok and (p.op=="CreateLadder" or p.op=="StartRaid" or p.op=="EndRaid") and msg or nil
-    if ok then msg="Change committed by sync host." end
+    if ok then
+        msg=p.op=="ImportGuildRoster" and ("Added "..#msg.." guild members in random order.") or "Change committed by sync host."
+    end
     self:enqueue("A",{req=p.req,target=sender,ok=ok==true,rev=revision(LL.db),created=created,message=type(msg)=="string" and msg or "Action failed."})
     LL:RefreshUI()
 end
@@ -942,7 +960,7 @@ function S:tick()
     for k,b in pairs(self.incoming) do if now-b.updated>45 then self.incoming[k]=nil end end
     for k,t in pairs(self.seen) do if now-t>300 then self.seen[k]=nil end end
     for k,t in pairs(self.requests) do if now-t>300 then self.requests[k]=nil end end
-    if self.pending and now-self.pending.when>90 then
+    if self.pending and now-self.pending.when>(self.pending.timeout or 90) then
         local id=self.pending.id
         if self.pending.op=="RefreshRaidRoster" and LL.trackedRaid and LL.trackedRaid.id==self.pending.targetID then
             LL:QueueRaidRosterRefresh()

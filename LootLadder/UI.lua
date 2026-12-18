@@ -1,6 +1,7 @@
 -- Named ladder manager and draggable launcher.
 local addonName, LL = ...
-local frame, launcher, tabContent, listContent, listScroll, heading, addButton
+local frame, launcher, tabContent, listContent, listScroll, heading, addButton, guildImportButton
+local guildImport={rows={},low=45,high=60,page=1}
 local tabs, rows = {}, {}
 local dialog, edit, prompt, errorText, submitButton
 local submitAction
@@ -36,6 +37,8 @@ Guild Theme uses your own guild's tabard colors and emblem as a subtle backgroun
 Use + New Ladder for additional lists, such as Main Ladder T1 or Alt Ladder T1. Select a tab to work with that ladder.
 
 + Add Player adds a character to the bottom. Enter their full name including surname. Edit corrects a name across ladders and loot recipients without moving its slot; merge affected raids first. X removes a character. Remove Ladder deletes an additional list, not its history.
+
+Guild Import fills the selected master ladder from your guild roster. Choose a minimum and maximum level (45–60, inclusive), review the eligible names, then Add Players. Online and offline guildmates not already on the list are appended in a single randomized batch by the sync host. Existing positions and freezes stay unchanged. Merge any active raids on that master first.
 
 Freeze keeps a player's slot fixed. Players below them move past the frozen slot when another player wins loot. A locked master cannot be edited until its raid sessions are merged.]]},
     {title="Raid Sessions",body=[[Join a raid, select the appropriate master ladder and click Start Raid. Review the matched and unranked names, then confirm.
@@ -84,7 +87,175 @@ local function text(parent, font)
     return parent:CreateFontString(nil, "OVERLAY", font or "GameFontHighlight")
 end
 
+local IMPORT_PAGE=8
+local function closeGuildImport()
+    if guildImport.frame then guildImport.frame:Hide() end
+end
+
+local function refreshImportPage()
+    local ui=guildImport
+    local p=ui.preview
+    local count=p and p.count or 0
+    local pages=math.max(1,math.ceil(count/IMPORT_PAGE))
+    ui.page=math.max(1,math.min(ui.page,pages))
+    local start=(ui.page-1)*IMPORT_PAGE
+    for i,row in ipairs(ui.rows) do
+        local entry=p and p.candidates[start+i]
+        if entry then
+            row.name:SetText(entry.name)
+            row.level:SetText(tostring(entry.level))
+            row.name:Show();row.level:Show()
+        else row.name:Hide();row.level:Hide() end
+    end
+    ui.pageText:SetText(count>0 and ((start+1).."–"..math.min(start+IMPORT_PAGE,count).." of "..count) or "No eligible additions")
+    ui.prev:SetEnabled(ui.page>1)
+    ui.next:SetEnabled(ui.page<pages)
+    local ready=LL:CanEditNow()==true and LL:Can("manage")
+    ui.add:SetText(count==1 and "Add 1 Player" or (count>1 and ("Add "..count.." Players") or "Add Players"))
+    ui.add:SetEnabled(ready and p~=nil and count>0 and count<=p.capacity)
+    local status
+    if not p then status=ui.error or "Waiting for the guild roster..."
+    else
+        status=count.." new | "..p.already.." already listed | "..p.total.." guild members"
+        if count>p.capacity then status=status.."\nOnly "..p.capacity.." slots remain; narrow the level range."
+        elseif not ready then status=status.."\nWait for current sync data before importing."
+        elseif count==0 then status=status.."\nNo new characters in this level range." end
+    end
+    ui.status:SetText(ui.notice or status)
+end
+
+local function refreshGuildImport(force)
+    local ui=guildImport
+    if not ui.frame or not ui.frame:IsShown() then return end
+    if not LL:SameScope(ui.scope) or LL.db.settings.selectedLadder~=ui.id
+        or not LL:Can("manage") then closeGuildImport();return end
+    local now=GetTime()
+    local rev=LL:CurrentRevision()
+    if force or rev~=ui.revision or ui.rosterVersion~=LL.guildRosterVersion or (not ui.preview and (not ui.checked or now-ui.checked>=2)) then
+        ui.checked=now;ui.revision=rev;ui.rosterVersion=LL.guildRosterVersion;ui.notice=nil
+        local ladder=LL:GetLadder(ui.id)
+        if ladder then ui.target:SetText("Add to: "..ladder.name.."  ("..#ladder.players.." players)") end
+        ui.preview,ui.error=LL:PreviewGuildImport(ui.id,ui.low,ui.high)
+        ui.page=1
+    end
+    refreshImportPage()
+end
+
+local function initializeGuildImport()
+    local ui=guildImport
+    ui.frame=CreateFrame("Frame","LootLadderGuildImportFrame",frame,"BackdropTemplate")
+    ui.frame:SetSize(480,425);ui.frame:SetPoint("CENTER");ui.frame:SetFrameStrata("FULLSCREEN_DIALOG")
+    ui.frame:EnableMouse(true);ui.frame:SetClampedToScreen(true)
+    ui.frame:SetBackdrop({bgFile="Interface\\DialogFrame\\UI-DialogBox-Background",edgeFile="Interface\\Tooltips\\UI-Tooltip-Border",edgeSize=16,insets={left=4,right=4,top=4,bottom=4}})
+    ui.frame:Hide()
+    local title=text(ui.frame,"GameFontNormalLarge");title:SetPoint("TOP",0,-16);title:SetText("Import Guild Roster")
+    local close=CreateFrame("Button",nil,ui.frame,"UIPanelCloseButton");close:SetPoint("TOPRIGHT",-3,-3)
+    ui.target=text(ui.frame,"GameFontHighlight")
+    ui.target:SetPoint("TOPLEFT",24,-43);ui.target:SetWidth(432);ui.target:SetJustifyH("LEFT");ui.target:SetWordWrap(false)
+
+    local function slider(name,x,label)
+        local valueText=text(ui.frame,"GameFontHighlight")
+        valueText:SetPoint("TOPLEFT",x,-73)
+        local control=CreateFrame("Slider",name,ui.frame,"OptionsSliderTemplate")
+        control:SetSize(190,17);control:SetPoint("TOPLEFT",x,-94)
+        control:SetMinMaxValues(45,60);control:SetValueStep(1)
+        if control.SetObeyStepOnDrag then control:SetObeyStepOnDrag(true) end
+        if _G[name.."Low"] then _G[name.."Low"]:SetText("45") end
+        if _G[name.."High"] then _G[name.."High"]:SetText("60") end
+        if _G[name.."Text"] then _G[name.."Text"]:SetText("") end
+        valueText:SetText(label)
+        return control,valueText
+    end
+    ui.minSlider,ui.minLabel=slider("LootLadderGuildImportMin",26,"Minimum level: 45")
+    ui.maxSlider,ui.maxLabel=slider("LootLadderGuildImportMax",264,"Maximum level: 60")
+    local function updateRange(which,value)
+        if ui.updating or type(value)~="number" then return end
+        value=math.max(45,math.min(60,math.floor(value+0.5)))
+        ui.updating=true
+        if which=="low" then
+            ui.low=math.min(value,ui.high)
+            if value~=ui.low then ui.minSlider:SetValue(ui.low) end
+        else
+            ui.high=math.max(value,ui.low)
+            if value~=ui.high then ui.maxSlider:SetValue(ui.high) end
+        end
+        ui.minLabel:SetText("Minimum level: "..ui.low)
+        ui.maxLabel:SetText("Maximum level: "..ui.high)
+        ui.updating=false
+        refreshGuildImport(true)
+    end
+    ui.minSlider:SetScript("OnValueChanged",function(_,v) updateRange("low",v) end)
+    ui.maxSlider:SetScript("OnValueChanged",function(_,v) updateRange("high",v) end)
+    ui.minSlider:SetValue(45);ui.maxSlider:SetValue(60)
+
+    ui.status=text(ui.frame,"GameFontHighlightSmall")
+    ui.status:SetPoint("TOPLEFT",24,-134);ui.status:SetWidth(432);ui.status:SetJustifyH("LEFT")
+    local previewLabel=text(ui.frame,"GameFontNormal")
+    previewLabel:SetPoint("TOPLEFT",24,-176);previewLabel:SetText("Eligible guildmates (randomized when added)")
+    local levelLabel=text(ui.frame,"GameFontNormalSmall")
+    levelLabel:SetPoint("TOPRIGHT",-26,-176);levelLabel:SetText("Level")
+    for i=1,IMPORT_PAGE do
+        local name=text(ui.frame,"GameFontHighlight")
+        name:SetPoint("TOPLEFT",28,-196-(i-1)*17);name:SetWidth(370);name:SetJustifyH("LEFT");name:SetWordWrap(false)
+        local level=text(ui.frame,"GameFontHighlight")
+        level:SetPoint("TOPRIGHT",-32,-196-(i-1)*17)
+        ui.rows[i]={name=name,level=level}
+    end
+    ui.prev=button(ui.frame,"Previous",82,23);ui.prev:SetPoint("BOTTOMLEFT",24,65)
+    ui.next=button(ui.frame,"Next",82,23);ui.next:SetPoint("BOTTOMRIGHT",-24,65)
+    ui.pageText=text(ui.frame,"GameFontHighlightSmall");ui.pageText:SetPoint("BOTTOM",0,71)
+    ui.prev:SetScript("OnClick",function() ui.page=ui.page-1;refreshImportPage() end)
+    ui.next:SetScript("OnClick",function() ui.page=ui.page+1;refreshImportPage() end)
+    local refresh=button(ui.frame,"Refresh Roster",125,26);refresh:SetPoint("BOTTOMLEFT",24,20)
+    refresh:SetScript("OnClick",function() LL:RequestGuildData();refreshGuildImport(true) end)
+    ui.add=button(ui.frame,"Add Players",150,26);ui.add:SetPoint("BOTTOM",0,20)
+    local cancel=button(ui.frame,"Cancel",90,26);cancel:SetPoint("BOTTOMRIGHT",-24,20)
+    cancel:SetScript("OnClick",closeGuildImport)
+    ui.add:SetScript("OnClick",function()
+        local p=ui.preview
+        if not p or p.count<1 or p.count>p.capacity then return end
+        if not LL:SameScope(ui.scope) or LL.db.settings.selectedLadder~=ui.id then closeGuildImport();return end
+        if not LL:SameRevision(ui.revision) then refreshGuildImport(true);ui.notice="Ladder changed; review the refreshed preview.";refreshImportPage();return end
+        if LL:CanEditNow()~=true or not LL:Can("manage") then refreshGuildImport(true);return end
+        local ok,result,pending=LL:ImportGuildRoster(ui.id,ui.low,ui.high,p.count,p.fingerprint)
+        if ok then
+            closeGuildImport()
+            LL:Print(pending and result or ("Added "..#result.." guild members in random order."))
+            LL:RefreshUI()
+        else
+            refreshGuildImport(true);ui.notice=result or "Import failed. Refresh and try again.";refreshImportPage()
+        end
+    end)
+    ui.frame:SetScript("OnHide",function()
+        ui.id=nil;ui.scope=nil;ui.preview=nil;ui.error=nil;ui.notice=nil;ui.checked=nil
+    end)
+    LL:RegisterThemePanel(ui.frame,480,425)
+end
+
+local function openGuildImport()
+    local ui=guildImport
+    if ui.frame:IsShown() then closeGuildImport();return end
+    local id=LL.db.settings.selectedLadder
+    local ladder=LL:GetLadder(id)
+    if not LL.context or LL.context.personal or not LL:Can("manage") or LL:CanEditNow()~=true
+        or not ladder or ladder.raid or LL:ActiveRaidCount(id)>0 then return end
+    LL:CloseThemeSettings()
+    if dialog:IsShown() or permissionsFrame:IsShown() or awardFrame:IsShown() then return end
+    historyFrame:Hide();helpFrame:Hide()
+    ui.id=id;ui.scope=LL:Scope();ui.page=1;ui.preview=nil;ui.notice=nil
+    ui.low,ui.high=45,60
+    ui.updating=true
+    ui.minSlider:SetValue(45);ui.maxSlider:SetValue(60)
+    ui.minLabel:SetText("Minimum level: 45");ui.maxLabel:SetText("Maximum level: 60")
+    ui.updating=false
+    ui.target:SetText("Add to: "..ladder.name.."  ("..#ladder.players.." players)")
+    ui.frame:Show()
+    LL:RequestGuildData()
+    refreshGuildImport(true)
+end
+
 local function openInput(title, hint, action, initial)
+    closeGuildImport()
     LL:CloseThemeSettings()
     inputScope = LL:Scope()
     inputRevision = LL.CurrentRevision and LL:CurrentRevision()
@@ -144,6 +315,7 @@ local function openAward(id,name)
     if ladder.raid and not LL:CanOperateRaid(id) then return end
     local allowed=LL:CheckLadderMutation(id,"award")
     if not allowed then return end
+    closeGuildImport()
     LL:CloseThemeSettings()
     awardData={id=id,name=name,scope=LL:Scope(),rev=LL:CurrentRevision()}
     awardDetails:SetText(name.."  |  "..ladder.name.."  |  Position "..tostring(LL:FindPosition(id,name)))
@@ -451,6 +623,7 @@ local function initializePermissions()
 end
 
 local function openPermissions()
+    closeGuildImport()
     LL:CloseThemeSettings()
     if not LL:Can("permissions") then return end
     if helpFrame and helpFrame:IsShown() then helpFrame:Hide() end
@@ -476,6 +649,7 @@ function LL:RefreshUI()
     local ctx = self.context
     local scope = self:Scope()
     if lastScope ~= scope then
+        closeGuildImport()
         self:CloseThemeSettings()
         if dialog and dialog:IsShown() then dialog:Hide() end
         if permissionsFrame and permissionsFrame:IsShown() then permissionsFrame:Hide() end
@@ -527,6 +701,7 @@ function LL:RefreshUI()
     else raidInfo:SetText("") end
     removeButton:SetEnabled(listEditable and ladder~=nil and not session and not permanent)
     showControl(addButton,self:Can("manage") and not session)
+    showControl(guildImportButton,ctx and not ctx.personal and ladder and not session and self:Can("manage"))
     for i, id in ipairs(db.ladderOrder) do
         local item = db.ladders[id]
         local tab = tabs[i]
@@ -555,10 +730,13 @@ function LL:RefreshUI()
     end
     for i = #db.ladderOrder + 1, #tabs do tabs[i]:Hide() end
     tabContent:SetHeight(math.max(30, math.ceil(#db.ladderOrder/2)*29))
+    heading:SetWidth(ctx and not ctx.personal and ladder and not session and self:Can("manage") and 250 or 375)
     heading:SetText(ladder and (ladder.name .. " (" .. #ladder.players .. " players)") or
         (not ctx and "Waiting for guild data. Click Refresh Guild Data to retry."
         or (self:Can("create") and "Create a new ladder to get started." or "No ladders yet. Use Sync to request the guild lists.")))
     addButton:SetEnabled(listEditable and ladder~=nil and not session)
+    guildImportButton:SetEnabled(listEditable and ladder~=nil and not session and ctx~=nil and not ctx.personal and self:Can("manage"))
+    refreshGuildImport(false)
     local players = ladder and ladder.players or {}
     local wins={}
     if session then
@@ -800,6 +978,7 @@ function LL:InitializeUI()
     historyButton=button(frame,"Loot History",105,26)
     historyButton:SetPoint("LEFT",permissionButton,"RIGHT",5,0)
     historyButton:SetScript("OnClick",function()
+        closeGuildImport()
         LL:CloseThemeSettings()
         if not LL:Scope() then return end
         if historyFrame:IsShown() then historyFrame:Hide() else
@@ -811,6 +990,7 @@ function LL:InitializeUI()
     helpButton=button(frame,"How It Works",112,26)
     helpButton:SetPoint("TOPRIGHT",-20,-46)
     helpButton:SetScript("OnClick",function()
+        closeGuildImport()
         LL:CloseThemeSettings()
         if helpFrame:IsShown() then helpFrame:Hide();return end
         if awardFrame:IsShown() or permissionsFrame:IsShown() then return end
@@ -892,7 +1072,8 @@ function LL:InitializeUI()
 
     heading = text(frame, "GameFontNormal")
     heading:SetPoint("TOPLEFT", 20, -277)
-    heading:SetWidth(375)
+    heading:SetWidth(250)
+    heading:SetWordWrap(false)
     heading:SetJustifyH("LEFT")
 
     addButton = button(frame, "+ Add Player", 130, 26)
@@ -905,6 +1086,10 @@ function LL:InitializeUI()
             return LL:AddPlayer(id, value)
         end)
     end)
+
+    guildImportButton=button(frame,"Guild Import",120,26)
+    guildImportButton:SetPoint("RIGHT",addButton,"LEFT",-6,0)
+    guildImportButton:SetScript("OnClick",openGuildImport)
 
     listScroll = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
     listScroll:SetPoint("TOPLEFT", 20, -311)
@@ -946,6 +1131,7 @@ function LL:InitializeUI()
     initializePermissions()
     initializeLootWindows()
     initializeHelp()
+    initializeGuildImport()
     self:RegisterThemePanel(frame,570,587)
     self:RegisterThemePanel(permissionsFrame,550,415)
     self:RegisterThemePanel(historyFrame,550,535)
@@ -954,9 +1140,10 @@ function LL:InitializeUI()
     self:RegisterThemePanel(dialog,360,160)
     self:InitializeThemeControls(frame,function()
         return not (dialog:IsShown() or awardFrame:IsShown() or permissionsFrame:IsShown()
-            or historyFrame:IsShown() or helpFrame:IsShown())
+            or historyFrame:IsShown() or helpFrame:IsShown() or guildImport.frame:IsShown())
     end)
     frame:SetScript("OnHide",function()
+        closeGuildImport()
         LL:CloseThemeSettings()
         dialog:Hide()
         permissionsFrame:Hide()
@@ -967,7 +1154,7 @@ function LL:InitializeUI()
     end)
     frame:SetScript("OnUpdate",function(_,elapsed)
         themeTime=themeTime+elapsed
-        if themeTime>=5 then themeTime=0;LL:RefreshTheme() end
+        if themeTime>=5 then themeTime=0;LL:RefreshTheme();refreshGuildImport(false) end
         -- Retry automatically if the client loaded the window before guild data.
         if LL.context and (not permissionsFrame:IsShown() or ranksReady) then openTime=0; return end
         openTime = openTime + elapsed

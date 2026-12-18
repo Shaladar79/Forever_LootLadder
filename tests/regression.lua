@@ -759,7 +759,7 @@ local function checkPanels(active,file,alpha)
             if active then assert(f.tint[1]==.20 and f.tint[4]==alpha*.65) end
         end
     end
-    assert(count==7,"Every addon panel must be themed")
+    assert(count==8,"Every addon panel must be themed")
 end
 local rev=LL:CurrentRevision()
 local config=LL:GetThemeSettings()
@@ -840,3 +840,88 @@ assert(not LL:RenamePlayer(renameID,"good spelling","New Name"))
 assert(LL:EndRaid(activeRename))
 assert(LL:RenamePlayer(renameID,"good spelling","New Name"))
 print("PASS: Edit name button, prefilled input, case-only correction, duplicate refusal, open-raid lock and freeze preservation.")
+
+-- Guild-import UI and atomic local writer. Offline rows and both endpoints
+-- qualify, while preexisting case/realm/legacy aliases do not get new slots.
+assert(not findButton("Guild Import")) -- personal mode
+guilded=true;guildLeader=true
+identity("Latch Key Kids","GM",0)
+local ok,importID=LL:CreateLadder("Guild Import Test");assert(ok)
+assert(LL:AddPlayer(importID,"Frozen Name") and LL:ToggleFreeze(importID,"Frozen Name"))
+assert(LL:AddPlayer(importID,"Already Listed") and LL:AddPlayer(importID,"LegacyName"))
+local importRoster={
+    {"Frozen Name-Realm",58,false},{"already listed",60,true},{"Legacy Name",56,false},
+    {"Alpha One",45,false},{"Gamma Three",55,true},{"Zeta Last",60,false},
+    {"Too Low",44,true},{"Too High",61,true}
+}
+function GetNumGuildMembers() return #importRoster end
+function GetGuildRosterInfo(i)
+    local r=importRoster[i]
+    if r then return r[1],"Members",9,r[2],nil,nil,nil,nil,r[3] end
+end
+LL:SelectLadder(importID);LL:RefreshUI()
+click("Guild Import")
+assert(LootLadderGuildImportFrame:IsShown())
+assert(LootLadderGuildImportMin.sliderValue==45 and LootLadderGuildImportMax.sliderValue==60)
+assert(findButton("Add 3 Players").enabled)
+LootLadderGuildImportMax:SetValue(55)
+assert(findButton("Add 2 Players").enabled)
+LootLadderGuildImportMin:SetValue(50)
+assert(findButton("Add 1 Player").enabled)
+LootLadderGuildImportMin:SetValue(60)
+assert(LootLadderGuildImportMin.sliderValue==55) -- never cross the upper end
+LootLadderGuildImportMax:SetValue(45)
+assert(LootLadderGuildImportMax.sliderValue==55)
+LootLadderGuildImportMin:SetValue(45);LootLadderGuildImportMax:SetValue(60)
+local beforeImport=LL:CurrentRevision()
+-- Roster changed after preview: never silently import a different cohort.
+importRoster[6][2]=44
+click("Add 3 Players")
+assert(LL:CurrentRevision()==beforeImport and LootLadderGuildImportFrame:IsShown())
+assert(findButton("Add 2 Players").enabled)
+importRoster[6][2]=60
+click("Refresh Roster")
+assert(findButton("Add 3 Players").enabled)
+local originalRandom=math.random
+math.random=function(n) assert(n>=2);return 1 end
+click("Add 3 Players")
+math.random=originalRandom
+assert(not LootLadderGuildImportFrame:IsShown())
+seq(importID,"Frozen Name,Already Listed,LegacyName,Gamma Three,Zeta Last,Alpha One")
+assert(LL:CurrentRevision()==beforeImport+1 and LL:IsFrozen(importID,"Frozen Name"))
+local emptyPreview=assert(LL:PreviewGuildImport(importID,45,60))
+assert(emptyPreview.count==0 and emptyPreview.already==6)
+click("Guild Import")
+assert(not findButton("Add Players").enabled)
+-- A missing level or restricted name blocks the entire capture.
+importRoster[8][2]=nil
+click("Refresh Roster")
+assert(not findButton("Add Players").enabled and not LL:PreviewGuildImport(importID,45,60))
+importRoster[8][2]=61
+local restricted={}
+function issecretvalue(v) return v==restricted end
+importRoster[8][1]=restricted
+assert(not LL:PreviewGuildImport(importID,45,60))
+issecretvalue=nil;importRoster[8][1]="Too High"
+click("Refresh Roster")
+local valid=assert(LL:PreviewGuildImport(importID,45,60))
+assert(valid.count==0)
+-- Changing selection closes a stale preview. Locked masters cannot import.
+LL:SelectLadder("0");LL:RefreshUI();assert(not LootLadderGuildImportFrame:IsShown())
+LL:SelectLadder(importID)
+local ok,lockRaid=LL:StartRaid(importID,{"Alpha One","Gamma Three"});assert(ok)
+LL:SelectLadder(importID);LL:RefreshUI()
+assert(not findButton("Guild Import").enabled and not LL:PreviewGuildImport(importID,45,60))
+assert(not LL:AppendGuildImportState(LL.db.ladders,importID,{"New Name"}))
+assert(LL:EndRaid(lockRaid))
+-- Pure replica append validates the complete batch before mutating.
+local prior=table.concat(LL:GetLadder(importID).players,",")
+assert(not LL:AppendGuildImportState(LL.db.ladders,importID,{"Brand New","Frozen Name"}))
+seq(importID,prior)
+local full={x={name="Full",players={}}}
+for i=1,1000 do full.x.players[i]="P"..i end
+assert(not LL:AppendGuildImportState(full,"x",{"Another"}) and #full.x.players==1000)
+assert(not LL:ValidGuildImportRange(44,60) and not LL:ValidGuildImportRange(58,50))
+identity("Latch Key Kids","Members",9)
+assert(not findButton("Guild Import") and not LL:PreviewGuildImport(importID,45,60))
+print("PASS: guild import slider limits, level endpoints, offline roster, case/realm/legacy duplicate filtering, preview drift, deterministic append, single revision, incomplete/secret roster, capacity, master lock and permissions.")

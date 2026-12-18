@@ -1,7 +1,7 @@
 -- Loot Ladder: named, ordered player lists.
 local addonName, LL = ...
 _G.LootLadder = LL
-LL.version = "0.6.0-alpha"
+LL.version = "0.6.1-alpha"
 
 local function clean(value)
     if type(value) ~= "string" then return nil end
@@ -76,6 +76,190 @@ function LL:AddPlayer(id, player)
     if self:FindPosition(id, player) then return false, "That player is already on this ladder." end
     table.insert(ladder.players, player)
     return true, player .. " added."
+end
+
+-- Guild import reads public roster data only. Unknown/restricted rows are
+-- not treated as absent; a partial roster must never become a bulk edit.
+local function public(v) return not issecretvalue or not issecretvalue(v) end
+local function boundedInteger(v,low,high)
+    return public(v) and type(v)=="number" and v>=low and v<=high and v==math.floor(v)
+end
+
+function LL:ValidGuildImportRange(low,high)
+    return boundedInteger(low,45,60) and boundedInteger(high,45,60) and low<=high
+end
+
+local function guildNameKeys(name)
+    local exact=name:lower()
+    local bare=exact:match("^[^-]+") or exact
+    local full=bare:find(" ",1,true)~=nil
+    local compact=full and bare:gsub(" ","") or exact:gsub("-","")
+    return exact,bare,compact,full
+end
+local function nameIndex()
+    return {exact={},bare={},compact={}}
+end
+local function indexName(index,name)
+    local exact,bare,compact=guildNameKeys(name)
+    index.exact[exact]=name
+    index.bare[bare]=index.bare[bare] or {}
+    index.compact[compact]=index.compact[compact] or {}
+    index.bare[bare][#index.bare[bare]+1]=name
+    index.compact[compact][#index.compact[compact]+1]=name
+end
+local function matchGuildName(index,name,legacy)
+    local exact,bare,compact,full=guildNameKeys(name)
+    if index.exact[exact] then return index.exact[exact] end
+    local result
+    for _,existing in ipairs(index.bare[bare] or {}) do
+        if LL:SameCharacterIdentity(existing,name) then
+            if result and result~=existing then return nil,true end
+            result=existing
+        end
+    end
+    if result or not legacy then return result end
+    for _,existing in ipairs(index.compact[compact] or {}) do
+        local _,_,_,existingFull=guildNameKeys(existing)
+        -- Match only a full two-part name to legacy compact/hyphen spelling.
+        if full~=existingFull then
+            if result and result~=existing then return nil,true end
+            result=existing
+        end
+    end
+    return result
+end
+local function validGuildRosterName(raw)
+    if not public(raw) or type(raw)~="string" then return nil end
+    local name=LL:NormalizeCharacterName(raw:gsub("%-+$",""))
+    if not name then return nil end
+    local _,bare=guildNameKeys(name)
+    local compact=bare:gsub(" ","")
+    if ({unknown=true,unknownobject=true,unknownentity=true,unknownbeing=true,unknownunit=true})[compact] then return nil end
+    for _,key in ipairs({"UNKNOWN","UNKNOWNOBJECT","UNKNOWNENTITY","UNKNOWNBEING","UNKNOWNUNIT"}) do
+        local v=_G[key]
+        if public(v) and type(v)=="string" and bare==v:lower() then return nil end
+    end
+    return name
+end
+-- A stable fingerprint of the sorted eligible names lets a small request
+-- require the same preview on the writer, even for a 1000-character ladder.
+-- It is a freshness check, not authentication or an authorization token.
+local function guildImportFingerprint(candidates)
+    local a,b=7919,1543
+    for _,entry in ipairs(candidates) do
+        local name=entry.name.."\0"
+        for j=1,#name do
+            local byte=name:byte(j)
+            a=(a*131+byte)%2147483647
+            b=(b*137+byte)%2147483629
+        end
+    end
+    return string.format("%d.%d",a,b)
+end
+
+function LL:PreviewGuildImport(id,low,high)
+    if not self.context or self.context.personal or not self:SameScope(self:Scope()) then
+        return nil,"Guild roster import requires your current guild."
+    end
+    if not self:Can("manage") then return nil,"Player-management permission required." end
+    if not self:ValidGuildImportRange(low,high) then return nil,"Choose levels 45–60." end
+    local ladder=id and self:GetLadder(id)
+    if not ladder or ladder.raid then return nil,"Select a master ladder first." end
+    local allowed,why=self:CheckLadderMutation(id,"manage")
+    if not allowed then return nil,why end
+    if type(GetNumGuildMembers)~="function" or type(GetGuildRosterInfo)~="function" then
+        return nil,"Guild roster API unavailable."
+    end
+    local ok,count=pcall(GetNumGuildMembers)
+    if not ok or not boundedInteger(count,1,10000) then return nil,"Waiting for the complete guild roster. Refresh and try again." end
+    local scope=self:Scope()
+    local existing,roster,matched=nameIndex(),nameIndex(),{}
+    for _,name in ipairs(ladder.players) do indexName(existing,name) end
+    local entries={}
+    for i=1,count do
+        local read,raw,_,_,level=pcall(GetGuildRosterInfo,i)
+        local name=read and validGuildRosterName(raw)
+        if not name or not boundedInteger(level,1,1000) then
+            return nil,"Guild roster is incomplete or restricted. Refresh and try again."
+        end
+        local duplicate,ambiguous=matchGuildName(roster,name,false)
+        if duplicate or ambiguous then return nil,"Ambiguous or duplicate guild roster names. Refresh and try again." end
+        indexName(roster,name)
+        entries[#entries+1]={name=name,level=level}
+    end
+    local candidates,already,inRange={},0,0
+    for _,entry in ipairs(entries) do
+        local name,level=entry.name,entry.level
+        if level>=low and level<=high then
+            local _,_,compact=guildNameKeys(name)
+            -- A compact alias is only safe when the roster itself has a
+            -- unique spelling for it. Exact and realm matches take priority.
+            local prior,multiple=matchGuildName(existing,name,#roster.compact[compact]==1)
+            if multiple or (prior and matched[prior:lower()]) then
+                return nil,"Ambiguous ladder names. Correct the existing entries before importing."
+            end
+            if prior then matched[prior:lower()]=true end
+            inRange=inRange+1
+            if prior then already=already+1
+            else candidates[#candidates+1]=entry end
+        end
+    end
+    local checked,again=pcall(GetNumGuildMembers)
+    if not checked or not public(again) or again~=count or not self:SameScope(scope) then
+        return nil,"Guild roster changed during capture. Refresh and try again."
+    end
+    table.sort(candidates,function(a,b) return a.name:lower()<b.name:lower() end)
+    return {candidates=candidates,count=#candidates,already=already,inRange=inRange,
+        total=count,capacity=math.max(0,1000-#ladder.players),fingerprint=guildImportFingerprint(candidates)}
+end
+
+-- Pure append used by both the writer and replicas. Validate the full batch
+-- before mutating; every existing slot, freeze, and history entry is retained.
+function LL:AppendGuildImportState(ladders,id,names)
+    local ladder=type(id)=="string" and ladders[id]
+    if not ladder or ladder.raid or type(names)~="table" or #names<1 or #names>1000
+        or #ladder.players+#names>1000 then return false,"Invalid import or ladder capacity exceeded." end
+    for _,l in pairs(ladders) do
+        if l.raid and l.raid.masterID==id then return false,"Merge active raids before importing." end
+    end
+    local count=0
+    for k in pairs(names) do
+        if not boundedInteger(k,1,#names) then return false,"Invalid import list." end
+        count=count+1
+    end
+    if count~=#names then return false,"Invalid import list." end
+    local seen=nameIndex()
+    for _,n in ipairs(ladder.players) do indexName(seen,n) end
+    for _,name in ipairs(names) do
+        if not self:ValidCharacterName(name) then return false,"Invalid import name." end
+        local prior,ambiguous=matchGuildName(seen,name,false)
+        if prior or ambiguous then return false,"Duplicate or ambiguous import name." end
+        indexName(seen,name)
+    end
+    for _,name in ipairs(names) do ladder.players[#ladder.players+1]=name end
+    return true
+end
+
+function LL:ImportGuildRoster(id,low,high,expectedCount,fingerprint)
+    if not boundedInteger(expectedCount,1,1000) or type(fingerprint)~="string" or
+        #fingerprint>24 or not fingerprint:match("^%d+%.%d+$") then return false,"Review the guild import preview first." end
+    local preview,why=self:PreviewGuildImport(id,low,high)
+    if not preview then self:RequestGuildData();return false,why end
+    if preview.count~=expectedCount or preview.fingerprint~=fingerprint then
+        self:RequestGuildData()
+        return false,"Eligible guild roster changed; refresh the preview and try again."
+    end
+    if preview.count>preview.capacity then return false,"The 1000-player ladder limit would be exceeded." end
+    local names={}
+    for _,entry in ipairs(preview.candidates) do names[#names+1]=entry.name end
+    -- Fisher-Yates on the authoritative writer, not independently on viewers.
+    for i=#names,2,-1 do
+        local j=math.random(i)
+        names[i],names[j]=names[j],names[i]
+    end
+    local ok,msg=self:AppendGuildImportState(self.db.ladders,id,names)
+    if not ok then return false,msg end
+    return true,names
 end
 
 function LL:RemovePlayer(id, player)
@@ -446,6 +630,7 @@ boot:SetScript("OnEvent",function(_,event,name)
     elseif event=="GROUP_ROSTER_UPDATE" then
         if LL.QueueRaidRosterRefresh then LL:QueueRaidRosterRefresh();LL:RefreshUI() end
     elseif LootLadderDB and LL.db then
+        if event=="GUILD_ROSTER_UPDATE" then LL.guildRosterVersion=(LL.guildRosterVersion or 0)+1 end
         if event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" then LL.loggedIn = true end
         if event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" or event == "PLAYER_GUILD_UPDATE" then
             LL:RequestGuildData()

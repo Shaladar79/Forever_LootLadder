@@ -26,7 +26,9 @@ local function client(name,initial)
     function e.GetRealmName() return "" end
     function e.UnitFactionGroup() return "Horde" end
     function e.GetNumGuildMembers() return #roster end
-    function e.GetGuildRosterInfo(i) return table.unpack(roster[i]) end
+    function e.GetGuildRosterInfo(i)
+        local r=roster[i];if r then return r[1],r[2],r[3],r[4],nil,nil,nil,nil,r[9] end
+    end
     function e.GetTime() return now end
     function e.time() return 1700000000+math.floor(now) end
     function e.GuildControlGetNumRanks() return 10 end
@@ -59,7 +61,7 @@ local function deliver()
     local incoming=bus;bus={}
     for _,msg in ipairs(incoming) do
         for _,c in ipairs(clients) do
-            if c.online and not (c.dropDelta and msg[2]:match("^8~D~")) then c.ll.sync:receive(table.unpack(msg)) end
+            if c.online and not (c.dropDelta and msg[2]:match("^9~D~")) then c.ll.sync:receive(table.unpack(msg)) end
         end
     end
 end
@@ -117,7 +119,7 @@ assert(same(gm,m) and same(gm,l))
 assert(gm.ll:ToggleFreeze("1","E"))
 local queued=clone(gm.ll.sync.queue)
 local prev=v.ll:CurrentRevision()
-for _,q in ipairs(queued) do v.ll.sync:receive("LootLadder060",q.msg,"GUILD","Member") end
+for _,q in ipairs(queued) do v.ll.sync:receive("LootLadder061",q.msg,"GUILD","Member") end
 assert(v.ll:CurrentRevision()==prev)
 waitFor(function() return connected(v) and same(gm,v) and connected(m) end,500)
 assert(v.ll:IsFrozen("1","E"))
@@ -163,7 +165,7 @@ assert(gm.ll:AddPlayer("1","Latest"))
 waitFor(function() return connected(v) and same(gm,v) end,600)
 local latest=v.ll:CurrentRevision()
 for i=#oldSnapshot,1,-1 do
-    v.ll.sync:receive("LootLadder060",oldSnapshot[i].msg,"GUILD","Master")
+    v.ll.sync:receive("LootLadder061",oldSnapshot[i].msg,"GUILD","Master")
 end
 assert(v.ll:CurrentRevision()==latest and same(gm,v))
 -- No peer takeover or offline officer mutation.
@@ -598,6 +600,44 @@ assert(g.ll:CurrentRevision()==afterRename+1 and o.ll:CurrentRevision()==afterRe
 assert(g.ll:SyncHostName()=="Leader Moon" and o.ll:IsSyncHost())
 assert(not g.ll:SetRankPermission(g.ll:Scope(),1,"Raid Leaders","award",false))
 g.online=false
+-- A remote officer imports from the guild roster through the delegated
+-- writer, with GM offline. The request contains a range/count/fingerprint;
+-- the writer independently recomputes candidates, checks, and shuffles.
+for _,r in ipairs(roster) do r[4]=r[1]=="Leader Moon" and 60 or 20 end
+roster[#roster+1]={"Roster A","Members",9,45}
+roster[#roster+1]={"Roster B","Members",9,55}
+roster[#roster+1]={"Roster C","Members",9,60}
+roster[#roster+1]={"Roster Low","Members",9,44}
+roster[#roster+1]={"Roster High","Members",9,61}
+local ok,guildImport=o.ll:CreateLadder("Guild Import Sync")
+assert(ok and o.ll:AddPlayer(guildImport,"Leader Moon") and o.ll:ToggleFreeze(guildImport,"Leader Moon"))
+waitFor(function() return connected(other) and connected(auditViewer) and
+    other.ll:CurrentRevision()==o.ll:CurrentRevision() and auditViewer.ll:CurrentRevision()==o.ll:CurrentRevision() end,1200)
+local preview=assert(other.ll:PreviewGuildImport(guildImport,45,60))
+assert(preview.count==3 and preview.already==1)
+assert(not auditViewer.ll:PreviewGuildImport(guildImport,45,60))
+local importRev=o.ll:CurrentRevision()
+assert(other.ll:ImportGuildRoster(guildImport,45,60,preview.count,preview.fingerprint))
+-- Level changes between requester preview and authoritative validation.
+roster[#roster-2][4]=43
+waitFor(function() return not other.ll.sync.pending and connected(other) end,1200)
+assert(o.ll:CurrentRevision()==importRev and order(o,guildImport)=="Leader Moon")
+roster[#roster-2][4]=60
+preview=assert(other.ll:PreviewGuildImport(guildImport,45,60))
+assert(preview.count==3)
+o.e.math=setmetatable({random=function(n) assert(n>=2);return 1 end},{__index=math})
+other.e.math=setmetatable({random=function() error("Replica must not shuffle") end},{__index=math})
+assert(other.ll:ImportGuildRoster(guildImport,45,60,preview.count,preview.fingerprint))
+waitFor(function() return not other.ll.sync.pending and connected(other) and connected(auditViewer)
+    and other.ll:CurrentRevision()==o.ll:CurrentRevision() and auditViewer.ll:CurrentRevision()==o.ll:CurrentRevision() end,1200)
+assert(o.ll:CurrentRevision()==importRev+1)
+assert(order(o,guildImport)=="Leader Moon,Roster B,Roster C,Roster A")
+assert(order(other,guildImport)==order(o,guildImport) and order(auditViewer,guildImport)==order(o,guildImport))
+assert(auditViewer.ll:IsFrozen(guildImport,"Leader Moon"))
+assert(assert(other.ll:PreviewGuildImport(guildImport,45,60)).count==0)
+assert(not other.ll:ImportGuildRoster(guildImport,45,60,0,"0.0"))
+assert(not auditViewer.ll:ImportGuildRoster(guildImport,45,60,3,preview.fingerprint))
+print("PASS: offline-GM bulk guild import through delegated writer, changed roster refusal, writer-only random order, single revision, exact replica append and read-only protection.")
 -- Delegate's local awards are committed; remote requests are serialized.
 assert(o.ll:AddPlayer(audit,"Host Added"))
 waitFor(function() return connected(other) and other.ll:CurrentRevision()==o.ll:CurrentRevision() end,1200)
@@ -655,6 +695,7 @@ waitFor(function() return g.ll.sync:master() and not o.ll.sync:master() and
     connected(o) and connected(other) and connected(fresh) end,1500)
 assert(g.ll:SyncHostName()=="" and o.ll:SyncHostName()=="")
 assert(order(g,audit)==order(o,audit) and order(g,audit)==order(fresh,audit))
+assert(order(g,guildImport)==order(o,guildImport) and order(fresh,guildImport)==order(g,guildImport))
 assert(g.ll:AwardPlayer(audit,"E",item,true))
 waitFor(function() return connected(o) and connected(fresh) and o.ll:CurrentRevision()==g.ll:CurrentRevision() end,1200)
 print("PASS: explicit GM handoff, single host, offline GM awards and stale-request rejection, fresh member trust, no timeout takeover, GM catch-up and return.")
