@@ -20,6 +20,54 @@ local historyFrame, historyButton, historyContent, historyFilter, historyPageTex
 local historyRows,historyIndices={},{}
 local historyPage,historySelectedOnly=1,false
 local HISTORY_PAGE=7
+local helpFrame,helpButton,helpScroll,helpContent,helpTitle,helpBody
+local helpTabs={}
+local helpPage=1
+local helpPages={
+    {title="Getting Started",body=[[Open Loot Ladder using the movable ladder icon or /lootladder.
+
+Guild masters: open Settings, assign rank permissions and save. Guild members may view synchronized ladders without editing.
+
+Press Sync to request the latest data. Wait for the guild master and current revision before making changes. The active guild and your access appear at the top of the window.]]},
+    {title="Master Ladders",body=[[The permanent Master Ladder holds your guild's overall loot priority. It cannot be deleted.
+
+Use + New Ladder for additional lists, such as Main Ladder T1 or Alt Ladder T1. Select a tab to work with that ladder.
+
++ Add Player adds a character to the bottom. Enter their full name including surname. X removes a character. Remove Ladder deletes an additional list, not its history.
+
+Freeze keeps a player's slot fixed. Players below them move past the frozen slot when another player wins loot. A locked master cannot be edited until its raid sessions are merged.]]},
+    {title="Raid Sessions",body=[[Join a raid, select the appropriate master ladder and click Start Raid. Review the matched and unranked names, then confirm.
+
+The new tab uses the in-game group leader's name, such as Lyte Blight's Raid. If the leader cannot be detected, the session owner's name is used. Names stay fixed until the session ends.
+
+Awards change the raid ladder, not the master. Several separate raid groups may use the same master; a player cannot be in two of its sessions.
+
+At the end, click End Raid / Merge. Only charged loot winners move down the master in their last-win order; everyone else retains relative priority, with master freezes respected.]]},
+    {title="Roster & Freeze",body=[[After starting a raid, live roster changes refresh the owner's session automatically. Use Refresh Raid Roster manually when needed, especially after a reload.
+
+Departed ranked players remain in the list and are frozen in place. Returning players regain eligibility unless manually or master-frozen.
+
+Late arrivals on the master are inserted according to current priority and prior raid awards. Adding arrivals may shift numerical slots, but does not reorder existing entries.
+
+Unranked guild members and PUGs appear separately. They do not receive ladder priority. An incomplete roster read requires review before freezing missing players.]]},
+    {title="Awarding Loot",body=[[Click Award Loot beside an eligible character. Shift-click an item into the focused field or paste its hyperlink. Leave it blank for a manual priority-only award.
+
+The rotation checkbox starts checked. Record Award moves the recipient to the lowest unfrozen position. Uncheck the box for recipes or other exceptions that should not cost priority.
+
+Frozen and absent players cannot receive ladder awards. An exception does not enter the master merge's charged-winner order.
+
+Loot Ladder records your decision; the lootmaster still delivers the item in-game. Automatic item eligibility, armor priority and PUG rolling are not implemented yet.]]},
+    {title="Loot History",body=[[Open Loot History to review items, recipients, dates, recording characters and before/after positions. Use All ladders / Selected ladder and Newer / Older to browse. Hover over linked items for their tooltips.
+
+Undo Award restores the latest award only if no other committed change has occurred. The awarding officer or GM can undo eligible awards; the record stays marked Undone. It cannot recover the actual item.
+
+For testing, the GM can use Clear Loot History after merging all open raid sessions. It permanently clears every record in this guild or personal scope, not positions or freezes. It also synchronizes to guild members.]]},
+    {title="Guild Sync",body=[[Settings controls permissions by guild rank. Ordinary members can browse ladders, raid sessions and history. Officers may perform actions granted to their rank.
+
+The actual guild master's online client is the authoritative writer. An officer's edits are requests until the GM confirms them. Wait for Synced/current data and do not repeat a pending award. Keep the GM online during guild raids.
+
+Only the session owner can refresh attendance from their group; the GM can award or merge a session. Use the same addon version when testing guild synchronization. /lootladder debug and /lootladder raiddebug help diagnose problems.]]},
+}
 
 local function button(parent, label, width, height)
     local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
@@ -396,6 +444,7 @@ end
 
 local function openPermissions()
     if not LL:Can("permissions") then return end
+    if helpFrame and helpFrame:IsShown() then helpFrame:Hide() end
     setupScope = LL:Scope()
     setupOfferedScope = setupScope
     permissionsFrame:Show()
@@ -470,15 +519,15 @@ function LL:RefreshUI()
         local item = db.ladders[id]
         local tab = tabs[i]
         if not tab then
-            tab = button(tabContent, "", 160, 26)
+            tab = button(tabContent, "", 244, 27)
             tabs[i] = tab
         end
         tab:ClearAllPoints()
-        tab:SetPoint("TOPLEFT", tabContent, "TOPLEFT", ((i-1)%3)*166, -math.floor((i-1)/3)*28)
+        tab:SetPoint("TOPLEFT", tabContent, "TOPLEFT", ((i-1)%2)*250, -math.floor((i-1)/2)*29)
         tab:SetText(item.name)
         local fs = tab:GetFontString()
         if fs then
-            fs:SetWidth(148)
+            fs:SetWidth(230)
             if fs.SetWordWrap then fs:SetWordWrap(false) end
         end
         tab:SetEnabled(id ~= selected)
@@ -486,10 +535,14 @@ function LL:RefreshUI()
             LL:SelectLadder(id)
             LL:RefreshUI()
         end)
+        tab:SetScript("OnEnter",function(self)
+            if GameTooltip then GameTooltip:SetOwner(self,"ANCHOR_TOP");GameTooltip:SetText(item.name);GameTooltip:Show() end
+        end)
+        tab:SetScript("OnLeave",function() if GameTooltip then GameTooltip:Hide() end end)
         tab:Show()
     end
     for i = #db.ladderOrder + 1, #tabs do tabs[i]:Hide() end
-    tabContent:SetHeight(math.max(30, math.ceil(#db.ladderOrder/3)*28))
+    tabContent:SetHeight(math.max(30, math.ceil(#db.ladderOrder/2)*29))
     heading:SetText(ladder and (ladder.name .. " (" .. #ladder.players .. " players)") or
         (not ctx and "Waiting for guild data. Click Refresh Guild Data to retry."
         or (self:Can("create") and "Create a new ladder to get started." or "No ladders yet. Use Sync to request the guild lists.")))
@@ -609,6 +662,48 @@ local function submitRaidRefresh(id,roster)
     LL:RefreshUI()
 end
 
+local function showHelpPage(index)
+    helpPage=index
+    local page=helpPages[index]
+    helpTitle:SetText(page.title)
+    helpBody:SetText(page.body)
+    for i,tab in ipairs(helpTabs) do tab:SetEnabled(i~=index) end
+    local height=helpBody.GetStringHeight and helpBody:GetStringHeight() or 0
+    if type(height)~="number" then height=0 end
+    helpContent:SetHeight(math.max(400,height+50))
+    helpScroll:SetVerticalScroll(0)
+end
+
+local function initializeHelp()
+    helpFrame=CreateFrame("Frame","LootLadderHelpFrame",frame,"BackdropTemplate")
+    helpFrame:SetSize(550,535);helpFrame:SetPoint("CENTER");helpFrame:SetFrameStrata("FULLSCREEN_DIALOG")
+    helpFrame:EnableMouse(true)
+    helpFrame:SetBackdrop({bgFile="Interface\\DialogFrame\\UI-DialogBox-Background",edgeFile="Interface\\Tooltips\\UI-Tooltip-Border",edgeSize=16,insets={left=4,right=4,top=4,bottom=4}})
+    helpFrame:Hide()
+    local title=text(helpFrame,"GameFontNormalLarge")
+    title:SetPoint("TOP",0,-18);title:SetText("How It Works")
+    local close=CreateFrame("Button",nil,helpFrame,"UIPanelCloseButton");close:SetPoint("TOPRIGHT",-3,-3)
+    for i,page in ipairs(helpPages) do
+        local index=i
+        local b=button(helpFrame,page.title,148,30)
+        b:SetPoint("TOPLEFT",16,-55-(i-1)*35)
+        b:SetScript("OnClick",function() showHelpPage(index) end)
+        helpTabs[i]=b
+    end
+    helpScroll=CreateFrame("ScrollFrame",nil,helpFrame,"UIPanelScrollFrameTemplate")
+    helpScroll:SetPoint("TOPLEFT",182,-55)
+    helpScroll:SetPoint("BOTTOMRIGHT",-35,56)
+    helpContent=CreateFrame("Frame",nil,helpScroll);helpContent:SetSize(329,400);helpScroll:SetScrollChild(helpContent)
+    helpTitle=text(helpContent,"GameFontNormalLarge")
+    helpTitle:SetPoint("TOPLEFT",3,-2);helpTitle:SetWidth(320);helpTitle:SetJustifyH("LEFT")
+    helpBody=text(helpContent,"GameFontHighlight")
+    helpBody:SetPoint("TOPLEFT",3,-32);helpBody:SetWidth(320);helpBody:SetJustifyH("LEFT")
+    helpBody:SetJustifyV("TOP")
+    if helpBody.SetSpacing then helpBody:SetSpacing(3) end
+    local done=button(helpFrame,"Close Help",115,26);done:SetPoint("BOTTOMRIGHT",-20,14)
+    done:SetScript("OnClick",function() helpFrame:Hide() end)
+end
+
 function LL:InitializeUI()
     frame = CreateFrame("Frame", "LootLadderMainFrame", UIParent, "BackdropTemplate")
     frame:SetSize(570, 587)
@@ -629,7 +724,7 @@ function LL:InitializeUI()
     local close = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
     close:SetPoint("TOPRIGHT", -3, -3)
 
-    newButton = button(frame, "+ New Ladder", 120, 26)
+    newButton = button(frame, "+ New Ladder", 105, 26)
     newButton:SetPoint("TOPLEFT", 20, -46)
     newButton:SetScript("OnClick", function()
         if not LL:Can("create") then return end
@@ -638,7 +733,7 @@ function LL:InitializeUI()
         end)
     end)
 
-    removeButton = button(frame,"Remove Ladder",125,26)
+    removeButton = button(frame,"Remove Ladder",110,26)
     removeButton:SetPoint("LEFT",newButton,"RIGHT",5,0)
     removeButton:SetScript("OnClick",function()
         if not LL:Can("delete") then return end
@@ -647,7 +742,7 @@ function LL:InitializeUI()
         if ladder and not ladder.permanent then StaticPopup_Show("LOOTLADDER_REMOVE_LADDER",ladder.name,nil,{id=id,scope=LL:Scope(),rev=LL.CurrentRevision and LL:CurrentRevision()}) end
     end)
 
-    permissionButton = button(frame,"Settings",110,26)
+    permissionButton = button(frame,"Settings",78,26)
     permissionButton:SetPoint("LEFT",removeButton,"RIGHT",5,0)
     permissionButton:SetScript("OnClick",function()
         openPermissions()
@@ -658,13 +753,24 @@ function LL:InitializeUI()
     refreshButton:SetPoint("TOPLEFT",20,-46)
     refreshButton:SetScript("OnClick",function() LL:RetryGuildData() end)
 
-    historyButton=button(frame,"Loot History",125,26)
-    historyButton:SetPoint("TOPRIGHT",-20,-46)
+    historyButton=button(frame,"Loot History",105,26)
+    historyButton:SetPoint("LEFT",permissionButton,"RIGHT",5,0)
     historyButton:SetScript("OnClick",function()
         if not LL:Scope() then return end
         if historyFrame:IsShown() then historyFrame:Hide() else
+            if helpFrame:IsShown() then helpFrame:Hide() end
             historyPage=1;historySelectedOnly=false;historyFrame:Show();LL:RefreshLootHistory()
         end
+    end)
+
+    helpButton=button(frame,"How It Works",112,26)
+    helpButton:SetPoint("TOPRIGHT",-20,-46)
+    helpButton:SetScript("OnClick",function()
+        if helpFrame:IsShown() then helpFrame:Hide();return end
+        if awardFrame:IsShown() or permissionsFrame:IsShown() then return end
+        if historyFrame:IsShown() then historyFrame:Hide() end
+        helpFrame:Show()
+        showHelpPage(helpPage)
     end)
 
     status = text(frame,"GameFontHighlightSmall")
@@ -703,11 +809,11 @@ function LL:InitializeUI()
                 StaticPopup_Show("LOOTLADDER_END_RAID",l.name,master.name,data)
             end
         else
-            local roster,message=LL:CaptureRaidRoster()
+            local roster,message,leader=LL:CaptureRaidRoster()
             if not roster then LL:Print(message);return end
             local projected,errorMessage=LL:ProjectRaid(id,roster)
             if not projected then LL:Print(errorMessage);return end
-            data.roster=roster
+            data.roster=roster;data.leader=leader
             if message then
                 LL:Print(message)
                 LL:Print("Detected raid: "..table.concat(roster,", "))
@@ -715,7 +821,9 @@ function LL:InitializeUI()
             if projected.unlisted>0 then
                 LL:Print("Unmatched (not on this master or name differs): "..table.concat(projected.unlistedNames,", "))
             end
-            local summary=#roster.." detected: "..#projected.players.." matched, "..projected.unlisted.." unranked."
+            local tabName=LL:BuildRaidName(leader or LL:CharacterUnitName("player"),tostring(LL.db.nextLadderID))
+            local summary="Raid tab: "..tabName.."\n"..#roster.." detected: "..#projected.players.." matched, "..projected.unlisted.." unranked."
+            if not leader then summary=summary.."\nLeader unavailable; using session owner." end
             if message then summary=summary.."\nReview the detected names in chat." end
             StaticPopup_Show("LOOTLADDER_START_RAID",l.name,summary,data)
         end
@@ -791,11 +899,13 @@ function LL:InitializeUI()
 
     initializePermissions()
     initializeLootWindows()
+    initializeHelp()
     frame:SetScript("OnHide",function()
         dialog:Hide()
         permissionsFrame:Hide()
         awardFrame:Hide()
         historyFrame:Hide()
+        helpFrame:Hide()
         setupOfferedScope = nil
     end)
     frame:SetScript("OnUpdate",function(_,elapsed)
@@ -816,15 +926,16 @@ function LL:InitializeUI()
             if not data or not LL:SameScope(data.scope) or not LL:SameRevision(data.rev) then
                 LL:Print("Ladder changed; reopen Start Raid.");return
             end
-            local roster,message=LL:CaptureRaidRoster()
+            local roster,message,leader=LL:CaptureRaidRoster()
             if not roster then LL:Print(message);return end
+            if leader~=data.leader then LL:Print("Raid leader changed; reopen Start Raid.");return end
             local confirmed={}
             for _,name in ipairs(data.roster) do confirmed[name:lower()]=true end
             if #roster~=#data.roster then LL:Print("Raid roster changed; reopen Start Raid.");return end
             for _,name in ipairs(roster) do
                 if not confirmed[name:lower()] then LL:Print("Raid roster changed; reopen Start Raid.");return end
             end
-            local ok,result,pending=LL:StartRaid(data.id,roster)
+            local ok,result,pending=LL:StartRaid(data.id,roster,nil,leader)
             LL:Print(ok and not pending and "Raid session created." or result)
             LL:RefreshUI()
         end,

@@ -1,7 +1,7 @@
--- Guild-only synchronization, protocol 6. The actual guild master is the sole
+-- Guild-only synchronization, protocol 7. The actual guild master is the sole
 -- writer. Remote edits are requests carrying the revision the officer viewed.
 local addonName, LL = ...
-local PREFIX, VERSION = "LootLadder055", "6"
+local PREFIX, VERSION = "LootLadder057", "7"
 local CHUNK, MAX_BYTES, MAX_PARTS = 180, 240000, 1400
 local MAX_QUEUE, MAX_INCOMING = 2400, 32
 local unpack = unpack or table.unpack
@@ -511,7 +511,7 @@ local function commit(op,args,actor,remote)
     nesting=nesting+1
     local called,ok,result,flag
     if op=="StartRaid" then
-        called,ok,result=pcall(raw[op],LL,args[1],args[2],actor)
+        called,ok,result=pcall(raw[op],LL,args[1],args[2],actor,args[3])
     elseif op=="UndoAward" then
         called,ok,result=pcall(raw[op],LL,args[1],actor,time())
     else
@@ -571,8 +571,13 @@ for op,action in pairs(actions) do
             if not args[2] then return false,"Enter a valid character name (first and surname)." end
         end
         if name=="StartRaid" then
-            -- Never allow caller-supplied ownership; the verified sender is used.
-            args={n=2,[1]=args[1],[2]=args[2]}
+            -- The third caller argument remains ignored (legacy ownership).
+            -- The fourth carries the detected raid leader for display only.
+            local leader=args[4]
+            if leader~=nil and leader~="" and not self:ResolveRaidLeader(args[2],leader) then
+                return false,"Reported raid leader is not on the captured roster."
+            end
+            args={n=3,[1]=args[1],[2]=args[2],[3]=leader or ""}
         end
         if name=="AwardPlayer" then
             local valid,link=self:ParseLootLink(args[3])
@@ -605,13 +610,17 @@ local function validRequest(p)
         or not stringOK(p.req,80) or not integer(p.rev,0,2147483646) then return false end
     local a=p.args
     local count=p.op=="CreateLadder" or p.op=="RemoveLadder" or p.op=="EndRaid" or p.op=="UndoAward"
-    count=count and 1 or (p.op=="AwardPlayer" and 4 or 2)
+    count=count and 1 or (p.op=="AwardPlayer" and 4 or (p.op=="StartRaid" and 3 or 2))
     if a.n~=count then return false end
     for k in pairs(a) do if k~="n" and not integer(k,1,count) then return false end end
     if p.op=="UndoAward" then return integer(a[1],1,20000) end
     if p.op=="CreateLadder" then return stringOK(a[1],60) end
     if not stringOK(a[1],20) or not a[1]:match("^%d+$") then return false end
-    if p.op=="StartRaid" or p.op=="RefreshRaidRoster" then return LL:ValidRaidRoster(a[2]) end
+    if p.op=="StartRaid" then
+        return LL:ValidRaidRoster(a[2]) and type(a[3])=="string"
+            and (a[3]=="" or LL:ResolveRaidLeader(a[2],a[3])~=nil)
+    end
+    if p.op=="RefreshRaidRoster" then return LL:ValidRaidRoster(a[2]) end
     if count>=2 and (not LL:ValidCharacterName(a[2])) then return false end
     if p.op=="AwardPlayer" then
         if type(a[3])~="string" or type(a[4])~="boolean" or not LL:ParseLootLink(a[3]) then return false end

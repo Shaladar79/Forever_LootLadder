@@ -59,7 +59,7 @@ local function deliver()
     local incoming=bus;bus={}
     for _,msg in ipairs(incoming) do
         for _,c in ipairs(clients) do
-            if c.online and not (c.dropDelta and msg[2]:match("^6~D~")) then c.ll.sync:receive(table.unpack(msg)) end
+            if c.online and not (c.dropDelta and msg[2]:match("^7~D~")) then c.ll.sync:receive(table.unpack(msg)) end
         end
     end
 end
@@ -117,7 +117,7 @@ assert(same(gm,m) and same(gm,l))
 assert(gm.ll:ToggleFreeze("1","E"))
 local queued=clone(gm.ll.sync.queue)
 local prev=v.ll:CurrentRevision()
-for _,q in ipairs(queued) do v.ll.sync:receive("LootLadder055",q.msg,"GUILD","Member") end
+for _,q in ipairs(queued) do v.ll.sync:receive("LootLadder057",q.msg,"GUILD","Member") end
 assert(v.ll:CurrentRevision()==prev)
 waitFor(function() return connected(v) and same(gm,v) and connected(m) end,500)
 assert(v.ll:IsFrozen("1","E"))
@@ -163,7 +163,7 @@ assert(gm.ll:AddPlayer("1","Latest"))
 waitFor(function() return connected(v) and same(gm,v) end,600)
 local latest=v.ll:CurrentRevision()
 for i=#oldSnapshot,1,-1 do
-    v.ll.sync:receive("LootLadder055",oldSnapshot[i].msg,"GUILD","Master")
+    v.ll.sync:receive("LootLadder057",oldSnapshot[i].msg,"GUILD","Master")
 end
 assert(v.ll:CurrentRevision()==latest and same(gm,v))
 -- No peer takeover or offline officer mutation.
@@ -508,3 +508,45 @@ waitFor(function() return clearReady(o) and clearReady(auditViewer) and not o.ll
 assert(#auditViewer.ll.db.history==1 and auditViewer.ll.db.history[1].itemID==19019)
 assert(order(auditViewer,audit)==orderBefore)
 print("PASS: GM-only clear snapshot, active-raid refusal, offline catchup, preserved ladder state, new awards after reset.")
+
+-- Different requesting officers may each be in a raid led by somebody else.
+-- The GM must use the supplied public leader name for display, but never
+-- grant ownership to that name or read the GM's unrelated group.
+local function namedReady(c)
+    return clearReady(c) and not c.ll.sync.pending
+end
+local function setGroup(c,group,leader)
+    c.e.IsInRaid=function() return true end
+    c.e.GetNumGroupMembers=function() return #group end
+    c.e.GetRaidRosterInfo=function(i)
+        local n=group[i]
+        if n then return n,n==leader and 2 or 0 end
+    end
+end
+setGroup(g,{"Wrong GM Leader"},"Wrong GM Leader")
+setGroup(o,{"A","Raid Captain","B"},"Raid Captain")
+setGroup(other,{"D","Second Lead","E"},"Second Lead")
+local r1,_,lead1=o.ll:CaptureRaidRoster()
+assert(lead1=="Raid Captain")
+local first=tostring(g.ll.db.nextLadderID)
+assert(o.ll:StartRaid(audit,r1,nil,lead1))
+waitFor(function() return namedReady(o) and namedReady(other) and namedReady(auditViewer) end,1000)
+assert(g.ll:GetLadder(first).name=="Raid Captain's Raid" and g.ll:GetLadder(first).raid.owner=="Leader Moon")
+local r2,_,lead2=other.ll:CaptureRaidRoster()
+assert(lead2=="Second Lead")
+local second=tostring(g.ll.db.nextLadderID)
+assert(other.ll:StartRaid(audit,r2,nil,lead2))
+waitFor(function() return namedReady(o) and namedReady(other) and namedReady(auditViewer) end,1000)
+for _,c in ipairs({g,o,other,auditViewer}) do
+    assert(c.ll:GetLadder(first).name=="Raid Captain's Raid")
+    assert(c.ll:GetLadder(second).name=="Second Lead's Raid")
+    assert(c.ll:GetLadder(first).raid.owner=="Leader Moon")
+    assert(c.ll:GetLadder(second).raid.owner=="Other Officer")
+end
+assert(not o.ll:EndRaid(second))
+assert(not other.ll:EndRaid(first))
+assert(o.ll:EndRaid(first))
+waitFor(function() return namedReady(o) and namedReady(other) and namedReady(auditViewer) end,1000)
+assert(other.ll:EndRaid(second))
+waitFor(function() return namedReady(o) and namedReady(other) and namedReady(auditViewer) end,1000)
+print("PASS: distinct raid-leader tabs replicated across two independent officer sessions; verified owner permissions preserved.")

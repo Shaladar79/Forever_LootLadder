@@ -97,6 +97,7 @@ function LL:CaptureRaidRoster()
         return nil,"Raid roster APIs are unavailable."
     end
     local roster,seen={},{}
+    local leaderCandidates={}
     local restricted=false
     local function add(name)
         if not name then return end
@@ -106,10 +107,10 @@ function LL:CaptureRaidRoster()
         end
     end
     for i=1,40 do
-        local raw
+        local raw,rank
         if type(GetRaidRosterInfo)=="function" then
-            local ok,value=pcall(GetRaidRosterInfo,i)
-            if ok then raw=value end
+            local ok,value,memberRank=pcall(GetRaidRosterInfo,i)
+            if ok then raw,rank=value,memberRank end
         end
         if not safe(raw) then
             -- Respect the game's secret-value restrictions. Do not try to
@@ -133,6 +134,16 @@ function LL:CaptureRaidRoster()
                 end
             end
             add(name)
+            if name and safe(rank) then
+                local leader=rank==2
+                -- Ordinary rank metadata is authoritative. If unavailable,
+                -- the public unit-leader flag is an optional fallback.
+                if rank==nil and type(UnitIsGroupLeader)=="function" then
+                    local ok,v=pcall(UnitIsGroupLeader,"raid"..i)
+                    leader=ok and safe(v) and (v==true or v==1)
+                end
+                if leader then leaderCandidates[name:lower()]=name end
+            end
         end
     end
     local count
@@ -181,13 +192,64 @@ function LL:CaptureRaidRoster()
     elseif count and count~=#roster then
         warning="Game reports "..count.." raid members; detected "..#roster..". Review the detected names before confirming."
     end
-    return roster,warning
+    local leader
+    local candidates=0
+    for _,n in pairs(leaderCandidates) do
+        candidates=candidates+1
+        leader=self:ResolveRaidLeader(roster,n)
+    end
+    if candidates~=1 then leader=nil end
+    return roster,warning,leader
+end
+
+-- The display identity belongs to the requester's captured raid roster;
+-- it is cosmetic metadata, not proof of guild rank or session ownership.
+function LL:ResolveRaidLeader(roster,leader)
+    if not validName(leader) or type(roster)~="table" then return nil end
+    local match,count=nil,0
+    for _,n in ipairs(roster) do
+        if validName(n) and sameCharacter(n,leader) then
+            match=n;count=count+1
+        end
+    end
+    if count==1 then return match end
+end
+
+local function truncateName(value,limit)
+    if #value<=limit then return value end
+    local stop=limit
+    while stop>0 do
+        local b=value:byte(stop+1)
+        if not b or b<128 or b>191 then break end
+        stop=stop-1
+    end
+    return value:sub(1,stop)
+end
+
+function LL:BuildRaidName(leader,id)
+    if not leader then return "Raid #"..tostring(id) end
+    local base=leader
+    -- If a full regional name includes a transport realm suffix, show only
+    -- the character's name. Keep legacy hyphenated names otherwise.
+    if base:find(" ",1,true) then base=base:match("^[^-]+") or base end
+    local used={}
+    for _,l in pairs(self.db.ladders) do used[l.name:lower()]=true end
+    local suffix="'s Raid"
+    local name=truncateName(base,60-#suffix)..suffix
+    local clash=0
+    while used[name:lower()] do
+        clash=clash+1
+        suffix="'s Raid ("..id..(clash>1 and "-"..clash or "")..")"
+        name=truncateName(base,60-#suffix)..suffix
+    end
+    return name
 end
 
 function LL:DebugRaidRoster()
-    local roster,warning=self:CaptureRaidRoster()
+    local roster,warning,leader=self:CaptureRaidRoster()
     if not roster then self:Print(warning);return end
     self:Print("Raid roster: "..#roster.." detected: "..table.concat(roster,", "))
+    self:Print("Raid leader: "..(leader or "unavailable"))
     if warning then self:Print(warning) end
     local id=self.db.settings.selectedLadder
     local selected=self:GetLadder(id)
@@ -450,7 +512,7 @@ function LL:TickRaidRoster()
     if ok then self:RefreshUI() end
 end
 
-function LL:StartRaid(masterID,roster,owner)
+function LL:StartRaid(masterID,roster,owner,leader)
     if not self:Can("award") then return false,"Award permission is required to start a raid." end
     local projected,message=self:ProjectRaid(masterID,roster)
     if not projected then return false,message end
@@ -459,11 +521,9 @@ function LL:StartRaid(masterID,roster,owner)
     if #self.db.ladderOrder>=151 then return false,"Too many ladders. Merge old raid sessions first." end
     local id=tostring(self.db.nextLadderID)
     if self.db.ladders[id] then return false,"Invalid next ladder ID." end
-    local name="Raid #"..id
-    local used={}
-    for _,l in pairs(self.db.ladders) do used[l.name:lower()]=true end
-    while used[name:lower()] do name=name.."*" end
-    if #name>60 then return false,"Unable to name the raid session." end
+    local reported=leader and leader~="" and self:ResolveRaidLeader(roster,leader) or nil
+    if leader and leader~="" and not reported then return false,"Reported raid leader is not on the captured roster." end
+    local name=self:BuildRaidName(reported or owner,id)
     local session={name=name,players=projected.players,frozen=projected.frozen,
         raid={masterID=masterID,owner=owner,awards={},awardCount=0,absent={},guests=self:ClassifyRaidGuests(projected.unlistedNames)}}
     self.db.nextLadderID=self.db.nextLadderID+1

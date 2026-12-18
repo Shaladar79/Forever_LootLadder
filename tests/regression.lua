@@ -657,3 +657,62 @@ seq(audit,orderBefore)
 assert(LL:IsFrozen(audit,"A")==freezeBefore and LL:IsFrozen(audit,"C"))
 assert(not LL:UndoAward(count))
 print("PASS: personal and GM clear confirmation, per-scope isolation, member/active-raid refusal, stale confirmation, preserved priority/freeze.")
+
+-- The Start Raid confirmation names the actual leader, not the officer who
+-- presses the button. A leader change between preview and confirmation
+-- requires reopening the popup.
+local ok,nameMaster=LL:CreateLadder("Named raid test")
+assert(ok)
+for _,n in ipairs({"A","B","C","D"}) do assert(LL:AddPlayer(nameMaster,n)) end
+local namedRoster={[1]={"A",1},[4]={"Leader Moon",2},[7]={"B",0}}
+occupied={}
+function GetRaidRosterInfo(i)
+    local member=namedRoster[i]
+    if member then return member[1],member[2] end
+end
+function GetNumGroupMembers() return 3 end
+function IsInRaid() return true end
+local captured,warning,leader=LL:CaptureRaidRoster()
+assert(captured and #captured==3 and not warning and leader=="Leader Moon")
+LL:SelectLadder(nameMaster);LL:RefreshUI()
+click("Start Raid")
+assert(popup.data.leader=="Leader Moon" and popup.two:find("Leader Moon's Raid",1,true))
+namedRoster[1][2]=2;namedRoster[4][2]=1
+accept()
+assert(LL:ActiveRaidCount(nameMaster)==0)
+namedRoster[1][2]=1;namedRoster[4][2]=2
+click("Start Raid");accept()
+local namedID=LL.db.settings.selectedLadder
+assert(LL:GetLadder(namedID).name=="Leader Moon's Raid")
+assert(LL:GetLadder(namedID).raid.owner=="Lyteblight")
+-- A collision is resolved by a stable unique ID suffix, preserving the name.
+local ok,namedSecond=LL:StartRaid(nameMaster,{"C","D","Leader Moon"},nil,"Leader Moon")
+assert(ok)
+assert(LL:GetLadder(namedSecond).name=="Leader Moon's Raid ("..namedSecond..")")
+assert(not LL:StartRaid(nameMaster,{"C","D"},nil,"Not In Raid"))
+assert(LL:EndRaid(namedID) and LL:EndRaid(namedSecond))
+-- Ordinary public unit-leader fallback when roster rank data is missing.
+namedRoster[1][2]=nil;namedRoster[4][2]=nil;namedRoster[7][2]=nil
+function UnitIsGroupLeader(unit) return unit=="raid4" end
+captured,warning,leader=LL:CaptureRaidRoster()
+assert(leader=="Leader Moon")
+function UnitIsGroupLeader() return false end
+captured,warning,leader=LL:CaptureRaidRoster()
+assert(leader==nil)
+local ok,fallbackID=LL:StartRaid(nameMaster,{"A","B"})
+assert(ok and LL:GetLadder(fallbackID).name=="Lyteblight's Raid")
+assert(LL:EndRaid(fallbackID))
+assert(#LL:BuildRaidName(string.rep("é",35),"123")<=60)
+-- Help is available to read-only guild members and its topics are selectable.
+identity("Latch Key Kids","Members",9)
+LL:RefreshUI()
+click("How It Works")
+assert(LootLadderHelpFrame:IsShown())
+click("Raid Sessions")
+assert(not findButton("Raid Sessions").enabled)
+click("Loot History") -- existing top navigation can close help
+assert(LootLadderHistoryFrame:IsShown() and not LootLadderHelpFrame:IsShown())
+click("Loot History")
+click("How It Works");click("Guild Sync");click("Close Help")
+assert(not LootLadderHelpFrame:IsShown())
+print("PASS: actual raid leader capture, leader change confirmation, unique tab names, owner fallback, read-only help navigation.")
