@@ -9,7 +9,7 @@ local newButton, removeButton, permissionButton, status
 local permissionsFrame, permissionsContent, permissionRows, permissionHint
 local permissionDone, permissionTitle, refreshButton
 local setupOfferedScope, setupScope, ranksReady
-local openTime = 0
+local openTime, themeTime = 0, 0
 local inputScope, inputRevision
 local syncButton, syncStatus
 local raidButton, raidInfo, raidRefreshButton, guestHeading
@@ -28,7 +28,9 @@ local helpPages={
 
 Guild masters: open Settings, assign rank permissions and save. Guild members may view synchronized ladders without editing.
 
-Press Sync to request the latest data. Wait for the guild master and current revision before making changes. The active guild and your access appear at the top of the window.]]},
+Press Sync to request the latest data. Wait for the guild master and current revision before making changes. The active guild and your access appear at the top of the window.
+
+Guild Theme uses your own guild's tabard colors and emblem as a subtle background. Change opacity or turn it off at any rank; no preferences are synchronized.]]},
     {title="Master Ladders",body=[[The permanent Master Ladder holds your guild's overall loot priority. It cannot be deleted.
 
 Use + New Ladder for additional lists, such as Main Ladder T1 or Alt Ladder T1. Select a tab to work with that ladder.
@@ -81,6 +83,7 @@ local function text(parent, font)
 end
 
 local function openInput(title, hint, action)
+    LL:CloseThemeSettings()
     inputScope = LL:Scope()
     inputRevision = LL.CurrentRevision and LL:CurrentRevision()
     submitAction = action
@@ -138,6 +141,7 @@ local function openAward(id,name)
     if ladder.raid and not LL:CanOperateRaid(id) then return end
     local allowed=LL:CheckLadderMutation(id,"award")
     if not allowed then return end
+    LL:CloseThemeSettings()
     awardData={id=id,name=name,scope=LL:Scope(),rev=LL:CurrentRevision()}
     awardDetails:SetText(name.."  |  "..ladder.name.."  |  Position "..tostring(LL:FindPosition(id,name)))
     awardEdit:SetText("")
@@ -443,6 +447,7 @@ local function initializePermissions()
 end
 
 local function openPermissions()
+    LL:CloseThemeSettings()
     if not LL:Can("permissions") then return end
     if helpFrame and helpFrame:IsShown() then helpFrame:Hide() end
     setupScope = LL:Scope()
@@ -463,9 +468,11 @@ function LL:RefreshUI()
     if not frame or not LootLadderDB then return end
     local db = self.db
     if not db then return end
+    self:RefreshTheme()
     local ctx = self.context
     local scope = self:Scope()
     if lastScope ~= scope then
+        self:CloseThemeSettings()
         if dialog and dialog:IsShown() then dialog:Hide() end
         if permissionsFrame and permissionsFrame:IsShown() then permissionsFrame:Hide() end
         if awardFrame and awardFrame:IsShown() then awardFrame:Hide() end
@@ -645,6 +652,7 @@ function LL:ToggleUI()
         openTime = 0
         frame:Show()
         self:RetryGuildData()
+        self:RefreshTheme(true)
         if self.sync then self.sync:query(false) end
     end
 end
@@ -756,6 +764,7 @@ function LL:InitializeUI()
     historyButton=button(frame,"Loot History",105,26)
     historyButton:SetPoint("LEFT",permissionButton,"RIGHT",5,0)
     historyButton:SetScript("OnClick",function()
+        LL:CloseThemeSettings()
         if not LL:Scope() then return end
         if historyFrame:IsShown() then historyFrame:Hide() else
             if helpFrame:IsShown() then helpFrame:Hide() end
@@ -766,6 +775,7 @@ function LL:InitializeUI()
     helpButton=button(frame,"How It Works",112,26)
     helpButton:SetPoint("TOPRIGHT",-20,-46)
     helpButton:SetScript("OnClick",function()
+        LL:CloseThemeSettings()
         if helpFrame:IsShown() then helpFrame:Hide();return end
         if awardFrame:IsShown() or permissionsFrame:IsShown() then return end
         if historyFrame:IsShown() then historyFrame:Hide() end
@@ -900,7 +910,18 @@ function LL:InitializeUI()
     initializePermissions()
     initializeLootWindows()
     initializeHelp()
+    self:RegisterThemePanel(frame,570,587)
+    self:RegisterThemePanel(permissionsFrame,550,415)
+    self:RegisterThemePanel(historyFrame,550,535)
+    self:RegisterThemePanel(awardFrame,480,278)
+    self:RegisterThemePanel(helpFrame,550,535)
+    self:RegisterThemePanel(dialog,360,160)
+    self:InitializeThemeControls(frame,function()
+        return not (dialog:IsShown() or awardFrame:IsShown() or permissionsFrame:IsShown()
+            or historyFrame:IsShown() or helpFrame:IsShown())
+    end)
     frame:SetScript("OnHide",function()
+        LL:CloseThemeSettings()
         dialog:Hide()
         permissionsFrame:Hide()
         awardFrame:Hide()
@@ -909,6 +930,8 @@ function LL:InitializeUI()
         setupOfferedScope = nil
     end)
     frame:SetScript("OnUpdate",function(_,elapsed)
+        themeTime=themeTime+elapsed
+        if themeTime>=5 then themeTime=0;LL:RefreshTheme() end
         -- Retry automatically if the client loaded the window before guild data.
         if LL.context and (not permissionsFrame:IsShown() or ranksReady) then openTime=0; return end
         openTime = openTime + elapsed

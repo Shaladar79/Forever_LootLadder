@@ -1,7 +1,7 @@
 -- Loot Ladder: named, ordered player lists.
 local addonName, LL = ...
 _G.LootLadder = LL
-LL.version = "0.5.7-alpha"
+LL.version = "0.5.8-alpha"
 
 local function clean(value)
     if type(value) ~= "string" then return nil end

@@ -1,10 +1,10 @@
 # Loot Ladder — WoW: Forever
 
-**Version 0.5.7-alpha:** in-addon How It Works guide, group-leader-named raid tabs and wider ladder tabs; GM-only clear loot history for testing; item-linked manual awards, no-rotation exceptions, paginated loot history, and revision-safe undo; live raid-roster refresh, automatic absence freezes, late-arrival insertion, separate unranked/PUG roster, and removal of PUG Mode control; Forever full-name matching and raid diagnostics, small/underfilled raid roster capture fix, permanent built-in Master Ladder, raid-session ladders and deferred master merges, guild synchronization, rank permissions, named ladders, manual awards, freeze and removal. No automatic loot delivery, automated eligibility, or PUG roll handling yet.
+**Version 0.5.8-alpha:** optional guild tabard theming with local opacity and on/off controls; in-addon How It Works guide, group-leader-named raid tabs and wider ladder tabs; GM-only clear loot history for testing; item-linked manual awards, no-rotation exceptions, paginated loot history, and revision-safe undo; live raid-roster refresh, automatic absence freezes, late-arrival insertion, separate unranked/PUG roster, and removal of PUG Mode control; Forever full-name matching and raid diagnostics, small/underfilled raid roster capture fix, permanent built-in Master Ladder, raid-session ladders and deferred master merges, guild synchronization, rank permissions, named ladders, manual awards, freeze and removal. No automatic loot delivery, automated eligibility, or PUG roll handling yet.
 
 ## Installation
 
-Download the repository ZIP, extract the inner LootLadder directory into the client's Interface/AddOns folder, and restart WoW: Forever. Enable Loot Ladder in AddOns. Target interface: 16001. Keep WTF/SavedVariables intact. 0.5.7-alpha uses protocol 7 because raid-start requests now include the detected group leader. Update all guild testers together; earlier versions cannot synchronize with 0.5.7-alpha. Existing SavedVariables, named ladders, active raid sessions and history are retained.
+Download the repository ZIP, extract the inner LootLadder directory into the client's Interface/AddOns folder, and restart WoW: Forever. Enable Loot Ladder in AddOns. Target interface: 16001. Keep WTF/SavedVariables intact. 0.5.8-alpha retains protocol 7 and can synchronize with 0.5.7-alpha. Older protocol versions remain incompatible. Existing SavedVariables, named ladders, active raid sessions and history are retained.
 
 ## Guild access and setup
 
@@ -13,6 +13,10 @@ Open Loot Ladder using its movable launcher or /lootladder. **How It Works** ope
 For Latch Key Kids only, defaults grant Raid Leader(s) and Lootmaster creation, player management, awards and freeze; Raid Marshal(s) and Loot Marshal(s) get awards and freeze. Other ranks are read-only; deletion defaults to GM only. Other guilds default to GM-only edits and can configure their own ranks. Guild identity uses guild name, faction, and realm when provided; WoW: Forever hides realm identifiers, so identical guild names on separate realms of the same faction cannot be distinguished when the realm is hidden. No attempt is made to recover hidden realm IDs.
 
 The previous unscoped saved ladders/history are copied once to the first verified GM guild with an empty scope, and retained at the old root as a backup. A non-GM's independent pre-sync data is also preserved in a local preSyncBackup when their first master copy arrives. It is not merged, and no other guild's data is sent. Unguilded characters have a separate personal sandbox.
+
+## Guild Theme
+
+Click **Guild Theme** in the upper-left of the main panel. The optional theme uses your current guild's public tabard background and border colors and emblem, with a faded watermark behind the contents. The main window, permissions, loot history, award form, help, name input and theme settings use the same style; the movable launcher remains unchanged. The theme starts enabled at 30% opacity, with a 0–60% slider and Reset Theme. All ranks can change these local, account-wide appearance preferences without changing loot data or synchronization. If guild identity or tabard data is unavailable or restricted, or the theme is disabled, the standard panel appearance is retained. The guild design is read locally from the game, not transmitted, and does not depend on wearing a tabard. Shared guild raids therefore use the member's guild; external raid leaders' guilds are not queried.
 
 ## Guild synchronization (alpha)
 
@@ -64,7 +68,7 @@ Optional commands: /lootladder new NAME, /lootladder add CHARACTER, /lootladder 
 
 ## Test with two or more accounts
 
-1. Install 0.5.7-alpha on the GM and a normal guild member (and preferably a Raid Leader or Lootmaster).
+1. Install 0.5.8-alpha on the GM and a normal guild member (and preferably a Raid Leader or Lootmaster).
 2. On the GM, open Loot Ladder and verify the existing lists. Open Settings to review permissions; keep the character online.
 3. On the member, open Loot Ladder, press Sync if needed, and wait for Synced. Compare ladder positions and freeze status.
 4. GM creates a test ladder, adds test names, freezes a player, awards another, and removes the test ladder. Confirm every operation reaches the member.
@@ -75,7 +79,8 @@ Optional commands: /lootladder new NAME, /lootladder add CHARACTER, /lootladder 
 9. Try a linked charged award, check Loot History, undo it immediately, then log a linked recipe without rotating. Test a remote officer and verify both audit entries across clients. Check that an intervening change disables undo, and that a raid merge ignores undone/no-charge awards.
 10. On a test copy, clear history after closing all raid sessions. Verify that all ladder positions and freezes remain unchanged, synchronized viewers have an empty history, and a new award is recorded normally.
 11. Have two officers start separate raids led by different characters; confirm the tabs use those actual leaders and are identical across synced clients. Open How It Works as a read-only member.
-12. If it fails, use /lootladder debug on both clients and report the displayed guild/rank, revision/status, and any Lua errors.
+12. Open Guild Theme on the GM and member; check the guild colors/emblem, change opacity, disable the theme, reset, reload and verify settings persist independently. Check the standard fallback on an unguilded character.
+13. If it fails, use /lootladder debug on both clients and report the displayed guild/rank, revision/status, and any Lua errors.
 
 ## Next
 

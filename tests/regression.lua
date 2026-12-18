@@ -14,6 +14,18 @@ function methods:SetText(v) self.value=v end
 function methods:GetText() return self.value or "" end
 function methods:SetScript(event,callback) self.scripts[event]=callback end
 function methods:SetEnabled(v) self.enabled=v end
+function methods:Enable() self.enabled=true end
+function methods:Disable() self.enabled=false end
+function methods:SetTexture(v) self.texture=v;return v~=999999 end
+function methods:SetColorTexture(...) self.tint={...} end
+function methods:SetVertexColor(...) self.vertex={...} end
+function methods:SetAlpha(v) self.alpha=v end
+function methods:SetBackdropBorderColor(...) self.border={...} end
+function methods:GetBackdropBorderColor() return 1,1,1,1 end
+function methods:SetValue(v)
+    self.sliderValue=v
+    if self.scripts.OnValueChanged then self.scripts.OnValueChanged(self,v) end
+end
 function methods:SetChecked(v) self.checked=v end
 function methods:GetChecked() return self.checked end
 function methods:Show() self.shown=true end
@@ -27,7 +39,9 @@ function methods:SetFocus() self.focused=true end
 function methods:ClearFocus() self.focused=false end
 function methods:HasFocus() return self.focused end
 function methods:CreateFontString() return CreateFrame("FontString") end
-function methods:CreateTexture() return CreateFrame("Texture") end
+function methods:CreateTexture(_,layer,_,sublevel)
+    local texture=CreateFrame("Texture",nil,self);texture.layer=layer;texture.sublevel=sublevel;return texture
+end
 function methods:SetPoint(...) self.point={...} end
 function methods:SetWidth(v) self.width=v end
 function methods:SetTextColor(...) self.color={...} end
@@ -66,6 +80,7 @@ assert(loadfile("LootLadder/Access.lua"))("LootLadder",LL)
 assert(loadfile("LootLadder/Core.lua"))("LootLadder",LL)
 assert(loadfile("LootLadder/Raid.lua"))("LootLadder",LL)
 assert(loadfile("LootLadder/Sync.lua"))("LootLadder",LL)
+assert(loadfile("LootLadder/Theme.lua"))("LootLadder",LL)
 assert(loadfile("LootLadder/UI.lua"))("LootLadder",LL)
 LootLadderDB={settings={selectedLadder="1",launcher={shown=true,point="CENTER",x=10,y=20}},
     ladders={["1"]={name="Main Ladder T1",players={"A","B","C","D","E"},frozen={c=true}}},
@@ -716,3 +731,85 @@ click("Loot History")
 click("How It Works");click("Guild Sync");click("Close Help")
 assert(not LootLadderHelpFrame:IsShown())
 print("PASS: actual raid leader capture, leader change confirmation, unique tab names, owner fallback, read-only help navigation.")
+
+
+-- Guild artwork is purely cosmetic: read-only users get the same appearance
+-- controls, no mutation to the scope's ladders/revision, and safe defaults.
+local countReads=0
+local secret={}
+local tabard
+local function data(file)
+    return {emblemFileID=file,backgroundColor={r=.20,g=.05,b=.04},
+        borderColor={r=.8,g=.6,b=.2},emblemColor={r=.95,g=.8,b=.4}}
+end
+C_GuildInfo.GetGuildTabardInfo=function(unit)
+    assert(unit=="player")
+    countReads=countReads+1
+    return tabard
+end
+local function checkPanels(active,file,alpha)
+    local count=0
+    for _,f in ipairs(frames) do
+        if f.kind=="Texture" and f.layer=="BACKGROUND" and f.sublevel==2 then
+            count=count+1
+            assert(f.shown==active,"Unexpected emblem visibility")
+            if active then assert(f.texture==file and f.alpha==alpha) end
+        elseif f.kind=="Texture" and f.layer=="BACKGROUND" and f.sublevel==1 then
+            assert(f.shown==active,"Unexpected background tint visibility")
+            if active then assert(f.tint[1]==.20 and f.tint[4]==alpha*.65) end
+        end
+    end
+    assert(count==7,"Every addon panel must be themed")
+end
+local rev=LL:CurrentRevision()
+local config=LL:GetThemeSettings()
+assert(config.enabled and config.opacity==30)
+checkPanels(false)
+tabard=data(414862)
+LL:RefreshTheme(true)
+checkPanels(true,414862,.3)
+local reads=countReads
+LL:RefreshTheme();LL:RefreshTheme()
+assert(countReads==reads,"Theme refresh should cache native API calls")
+click("Guild Theme")
+assert(LootLadderThemeFrame:IsShown() and LootLadderThemeEnabled:GetChecked())
+LootLadderThemeOpacity:SetValue(55)
+assert(config.opacity==55 and LootLadderThemeOpacity.sliderValue==55)
+checkPanels(true,414862,.55)
+LootLadderThemeEnabled:SetChecked(false)
+LootLadderThemeEnabled.scripts.OnClick(LootLadderThemeEnabled)
+assert(not config.enabled and not LootLadderThemeOpacity.enabled)
+checkPanels(false)
+assert(LL:CurrentRevision()==rev and LL.db.settings.guildTheme==nil)
+click("Reset Theme")
+assert(config.enabled and config.opacity==30 and LootLadderThemeOpacity.enabled)
+checkPanels(true,414862,.3)
+LootLadderThemeOpacity:SetValue(0);checkPanels(false)
+LootLadderThemeOpacity:SetValue(30);checkPanels(true,414862,.3)
+click("Done")
+assert(not LootLadderThemeFrame:IsShown())
+-- Later native data refresh and guild change replace, not layer, the old art.
+tabard=data(12345);clock=clock+21;LL:RefreshTheme()
+checkPanels(true,12345,.3)
+tabard=nil
+identity("Other Guild","Member",5);checkPanels(false)
+tabard=data(87654);clock=clock+5;LL:RefreshTheme();checkPanels(true,87654,.3)
+-- Guard returned secrets, invalid file/color values, and native API failures.
+function issecretvalue(v) return v==secret end
+tabard=data(98765);tabard.emblemColor=secret
+LL:RefreshTheme(true);checkPanels(false)
+tabard=data(secret);LL:RefreshTheme(true);checkPanels(false)
+tabard=secret;LL:RefreshTheme(true);checkPanels(false)
+issecretvalue=nil
+tabard=data(999999);LL:RefreshTheme(true);checkPanels(false)
+tabard=data(12345);tabard.borderColor.r=2;LL:RefreshTheme(true);checkPanels(false)
+C_GuildInfo.GetGuildTabardInfo=function() error("unavailable") end
+LL:RefreshTheme(true);checkPanels(false)
+C_GuildInfo.GetGuildTabardInfo=nil
+LL:RefreshTheme(true);checkPanels(false)
+guilded=false;identity(nil,nil,nil);checkPanels(false)
+assert(LL.context.personal and config.enabled and config.opacity==30)
+-- Restoring the standard background also restores the original border.
+assert(LootLadderMainFrame.border[1]==1 and LootLadderMainFrame.border[2]==1)
+assert(LootLadderDB.settings.guildTheme==config)
+print("PASS: guild theme for all ranks/panels, local settings, opacity/toggle/reset, guild and personal fallback, cache and restricted/missing API handling.")
