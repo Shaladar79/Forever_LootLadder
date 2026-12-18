@@ -1,7 +1,7 @@
--- Guild-only synchronization, protocol 5. The actual guild master is the sole
+-- Guild-only synchronization, protocol 6. The actual guild master is the sole
 -- writer. Remote edits are requests carrying the revision the officer viewed.
 local addonName, LL = ...
-local PREFIX, VERSION = "LootLadder054", "5"
+local PREFIX, VERSION = "LootLadder055", "6"
 local CHUNK, MAX_BYTES, MAX_PARTS = 180, 240000, 1400
 local MAX_QUEUE, MAX_INCOMING = 2400, 32
 local unpack = unpack or table.unpack
@@ -154,9 +154,16 @@ local function validLadder(l)
 end
 local allowedHistory={recipient=true,itemID=true,itemLink=true,boss=true,raid=true,ladderID=true,
     ladderName=true,mode=true,charged=true,chargedPlayer=true,timestamp=true,note=true,manual=true,
-    positionBefore=true,positionAfter=true,actor=true,masterLadderID=true,raidSessionID=true}
+    positionBefore=true,positionAfter=true,actor=true,masterLadderID=true,raidSessionID=true,
+    awardRevision=true,priorRaidWin=true,undone=true,undoneBy=true,undoneAt=true}
 local function validHistory(h)
     if type(h)~="table" or not stringOK(h.recipient,80) then return false end
+    if h.awardRevision~=nil and not integer(h.awardRevision,1,2147483646) then return false end
+    if h.priorRaidWin~=nil and not integer(h.priorRaidWin,0,1000) then return false end
+    if h.undone~=nil then
+        if h.undone~=true or h.awardRevision==nil or not LL:ValidCharacterName(h.undoneBy)
+            or not integer(h.undoneAt,0,99999999999) then return false end
+    elseif h.undoneAt~=nil or h.undoneBy~=nil then return false end
     for k,v in pairs(h) do
         if not allowedHistory[k] then return false end
         if type(v)=="string" then
@@ -347,9 +354,9 @@ end
 local raw={}
 local actions={CreateLadder="create",RemoveLadder="delete",AddPlayer="manage",
     RemovePlayer="manage",ToggleFreeze="freeze",AwardPlayer="award",
-    MoveToBottom="award",RecordAward="award",SetRankPermission="permissions",StartRaid="award",EndRaid="award",RefreshRaidRoster="award"}
+    MoveToBottom="award",RecordAward="award",SetRankPermission="permissions",StartRaid="award",EndRaid="award",RefreshRaidRoster="award",UndoAward="award"}
 local public={CreateLadder=true,RemoveLadder=true,AddPlayer=true,RemovePlayer=true,
-    ToggleFreeze=true,AwardPlayer=true,StartRaid=true,EndRaid=true,RefreshRaidRoster=true}
+    ToggleFreeze=true,AwardPlayer=true,StartRaid=true,EndRaid=true,RefreshRaidRoster=true,UndoAward=true}
 local nesting=0
 local function makePatch(op,args,result,beforeHistory)
     local p={rev=revision(LL.db),updated=LL.db.syncUpdated,op=op}
@@ -373,6 +380,10 @@ local function makePatch(op,args,result,beforeHistory)
         p.id=args[1];p.player=type(args[2])=="string" and args[2]:match("^%s*(.-)%s*$") or args[2];p.frozen=LL:IsFrozen(p.id,p.player)
     elseif op=="MoveToBottom" then
         p.id=args[1];p.player=type(args[2])=="string" and args[2]:match("^%s*(.-)%s*$") or args[2]
+    elseif op=="UndoAward" then
+        p.historyIndex=args[1]
+        local h=LL.db.history[p.historyIndex]
+        p.undoneBy=h.undoneBy;p.undoneAt=h.undoneAt
     elseif op=="RecordAward" or op=="AwardPlayer" then
         p.id=result.ladderID
         p.player=result.charged and result.chargedPlayer or nil
@@ -389,7 +400,11 @@ end
 local function applyPatch(data,p)
     local op,id,player=p.op,p.id,p.player
     if not actions[op] then return false end
-    if op=="SetRankPermission" then
+    if op=="UndoAward" then
+        if not integer(p.historyIndex,1,#data.history) or not LL:ValidCharacterName(p.undoneBy)
+            or not integer(p.undoneAt,0,99999999999) or p.history~=nil then return false end
+        return LL:UndoAwardState(data.ladders,data.history,p.historyIndex,p.rev-1,p.undoneBy,p.undoneAt)
+    elseif op=="SetRankPermission" then
         if not validPermissions(p.permissions) then return false end
         data.permissions=p.permissions;return true
     end
@@ -454,21 +469,28 @@ local function applyPatch(data,p)
                     if op=="MoveToBottom" then return false end
                     LL:TrackRaidAward(l,canonical)
                 end
-            elseif op~="RecordAward" then return false end
+            elseif op~="RecordAward" and op~="AwardPlayer" then return false end
         end
     end
     if op=="RecordAward" or op=="AwardPlayer" then
         if not validHistory(p.history) or p.historyIndex~=#data.history+1 then return false end
+        if op=="AwardPlayer" then
+            local h=p.history
+            if h.awardRevision~=p.rev or h.ladderID~=id or h.charged~=(player~=nil)
+                or (player and h.chargedPlayer~=player) or h.undone~=nil then return false end
+        end
         data.history[#data.history+1]=p.history
     elseif p.history~=nil then return false end
     return true
 end
 local function sessionTarget(op,args)
+    if op=="UndoAward" then local h=LL.db.history[args[1]];return h and h.ladderID end
     if op=="RecordAward" then return type(args[1])=="table" and (args[1].ladderID or LL.db.settings.selectedLadder) end
     if op=="AwardPlayer" or op=="ToggleFreeze" or op=="EndRaid" or op=="MoveToBottom"
         or op=="AddPlayer" or op=="RemovePlayer" or op=="RemoveLadder" or op=="RefreshRaidRoster" then return args[1] end
 end
 local function mayOperate(op,args,actor,override)
+    if op=="UndoAward" then return LL:CanUndoAward(args[1],actor,override) end
     local id=sessionTarget(op,args)
     local l=id and LL.db.ladders[id]
     if op=="RefreshRaidRoster" and (not l or not LL:CanRefreshRaid(id,actor)) then
@@ -490,6 +512,8 @@ local function commit(op,args,actor,remote)
     local called,ok,result,flag
     if op=="StartRaid" then
         called,ok,result=pcall(raw[op],LL,args[1],args[2],actor)
+    elseif op=="UndoAward" then
+        called,ok,result=pcall(raw[op],LL,args[1],actor,time())
     else
         called,ok,result,flag=pcall(raw[op],LL,unpack(args,1,args.n or #args))
     end
@@ -497,10 +521,14 @@ local function commit(op,args,actor,remote)
     if not called then LL:Print("Action failed: "..tostring(ok));return false,"Action failed." end
     if not ok then return false,result end
     if flag=="unchanged" then return true,result end
+    LL.db.syncRevision=revision(LL.db)+1
+    LL.db.syncUpdated=time()
+    if #LL.db.history>before then
+        local h=LL.db.history[#LL.db.history]
+        h.actor=actor
+        if op=="AwardPlayer" then h.awardRevision=revision(LL.db) end
+    end
     if LL.context and not LL.context.personal then
-        LL.db.syncRevision=revision(LL.db)+1
-        LL.db.syncUpdated=time()
-        if #LL.db.history>before and actor then LL.db.history[#LL.db.history].actor=actor end
         local patch=makePatch(op,args,result,before)
         if not S:enqueue("D",patch) then S.snapshotWanted=true end
     end
@@ -537,7 +565,12 @@ for op,action in pairs(actions) do
             args={n=2,[1]=args[1],[2]=args[2]}
         end
         if name=="AwardPlayer" then
-            args[3]="guild";args.n=3
+            local valid,link=self:ParseLootLink(args[3])
+            if not valid then return false,link end
+            if args[4]~=nil and type(args[4])~="boolean" then return false,"Invalid award type." end
+            args[3]=link or "";args[4]=args[4]~=false;args.n=4
+        elseif name=="UndoAward" then
+            args={n=1,[1]=args[1]}
         end
         if name=="RefreshRaidRoster" then
             local allowed,message=mayOperate(name,args,LL:CharacterUnitName("player"),false)
@@ -561,15 +594,18 @@ local function validRequest(p)
     if type(p.op)~="string" or not public[p.op] or type(p.args)~="table"
         or not stringOK(p.req,80) or not integer(p.rev,0,2147483646) then return false end
     local a=p.args
-    local count=p.op=="CreateLadder" or p.op=="RemoveLadder" or p.op=="EndRaid"
-    count=count and 1 or (p.op=="AwardPlayer" and 3 or 2)
+    local count=p.op=="CreateLadder" or p.op=="RemoveLadder" or p.op=="EndRaid" or p.op=="UndoAward"
+    count=count and 1 or (p.op=="AwardPlayer" and 4 or 2)
     if a.n~=count then return false end
     for k in pairs(a) do if k~="n" and not integer(k,1,count) then return false end end
+    if p.op=="UndoAward" then return integer(a[1],1,20000) end
     if p.op=="CreateLadder" then return stringOK(a[1],60) end
     if not stringOK(a[1],20) or not a[1]:match("^%d+$") then return false end
     if p.op=="StartRaid" or p.op=="RefreshRaidRoster" then return LL:ValidRaidRoster(a[2]) end
     if count>=2 and (not LL:ValidCharacterName(a[2])) then return false end
-    if count==3 and a[3]~="guild" and a[3]~="pug" then return false end
+    if p.op=="AwardPlayer" then
+        if type(a[3])~="string" or type(a[4])~="boolean" or not LL:ParseLootLink(a[3]) then return false end
+    end
     return true
 end
 function S:handleRequest(p,sender,member)

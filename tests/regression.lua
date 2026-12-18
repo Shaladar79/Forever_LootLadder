@@ -23,6 +23,9 @@ function methods:Hide()
 end
 function methods:IsShown() return self.shown end
 function methods:GetFontString() return self.font end
+function methods:SetFocus() self.focused=true end
+function methods:ClearFocus() self.focused=false end
+function methods:HasFocus() return self.focused end
 function methods:CreateFontString() return CreateFrame("FontString") end
 function methods:CreateTexture() return CreateFrame("Texture") end
 function methods:SetPoint(...) self.point={...} end
@@ -40,6 +43,11 @@ end
 UIParent=CreateFrame("Frame")
 SlashCmdList={}
 StaticPopupDialogs={}
+local linkHooks={}
+function hooksecurefunc(name,fn) linkHooks[name]=fn end
+function ChatEdit_InsertLink() end
+function HandleModifiedItemClick() end
+function IsModifiedClick(key) return key=="CHATLINK" end
 function StaticPopup_Show(key,one,two,data) popup={key=key,data=data,one=one,two=two} end
 function IsLoggedIn() return true end
 function IsInGuild() return guilded end
@@ -140,7 +148,8 @@ identity("Latch Key Kids","GM",0)
 assert(LL:IsFrozen("1","C"))
 seq("1","A,B,C,D,E")
 click("Award Loot")
-accept()
+assert(LootLadderAwardFrame:IsShown())
+click("Record Award")
 seq("1","B,D,C,E,A")
 assert(LL.db.history[2].positionBefore==1 and LL.db.history[2].positionAfter==5)
 assert(LootLadderDB.ladders["1"].players[1]=="A","Legacy backup mutated")
@@ -502,3 +511,104 @@ assert(LL:EndRaid(activeID))
 seq(dynamic,"C,D,F,B,E,A")
 assert(LL:IsFrozen(dynamic,"E") and not LL:IsFrozen(dynamic,"C"))
 print("PASS: automatic attendance, manual refresh, uncertain capture confirmation, separate guests, late arrivals, independent freezes, and departure-safe merge.")
+
+-- Item-linked award modal, history panel, non-charged exceptions and undo.
+local item="|cffa335ee|Hitem:19019:0:0:0|h[Test Sword]|h|r"
+local recipe="|cff0070dd|Hitem:12345:0:0|h[Test Recipe]|h|r"
+assert(LL:ParseLootLink(item))
+assert(LL:ParseLootLink("|cnIQ4:|Hitem:19019:0:0|h[Test]|h|r"))
+assert(not LL:ParseLootLink("|Hspell:1|h[Spell]|h"))
+assert(not LL:ParseLootLink("|Hitem:10-5|h[Malformed]|h"))
+assert(not LL:ParseLootLink("|Hitem:10|h[Bad|Tbad]|h"))
+local ok,audit=LL:CreateLadder("Audit test")
+assert(ok)
+for _,n in ipairs({"A","B","C","D","E"}) do assert(LL:AddPlayer(audit,n)) end
+assert(LL:ToggleFreeze(audit,"C"))
+LL:SelectLadder(audit);LL:RefreshUI()
+click("Award Loot")
+assert(LootLadderAwardFrame:IsShown())
+assert(linkHooks.ChatEdit_InsertLink)
+linkHooks.ChatEdit_InsertLink(item)
+assert(LootLadderAwardItemEdit:GetText()==item)
+click("Record Award")
+assert(not LootLadderAwardFrame:IsShown())
+seq(audit,"B,D,C,E,A")
+local index=#LL.db.history
+local h=LL.db.history[index]
+assert(h.recipient=="A" and h.itemLink==item and h.itemID==19019 and h.charged)
+assert(h.positionBefore==1 and h.positionAfter==5 and h.awardRevision==LL:CurrentRevision())
+click("Loot History")
+assert(LootLadderHistoryFrame:IsShown())
+assert(findButton("Undo Award").enabled)
+click("Undo Award")
+assert(popup.key=="LOOTLADDER_UNDO_AWARD")
+accept()
+seq(audit,"A,B,C,D,E")
+assert(#LL.db.history==index and h.undone and h.undoneBy=="Lyteblight" and h.undoneAt)
+assert(not LL:UndoAward(index))
+assert(not findButton("Undo Award").enabled)
+click("Loot History")
+click("Award Loot")
+LootLadderAwardItemEdit:SetText(recipe);LootLadderAwardCharge:SetChecked(false)
+click("Record Award")
+seq(audit,"A,B,C,D,E")
+index=#LL.db.history
+h=LL.db.history[index]
+assert(h.itemLink==recipe and h.itemID==12345 and not h.charged and h.positionBefore==1 and h.positionAfter==1)
+assert(LL:UndoAward(index))
+seq(audit,"A,B,C,D,E")
+assert(h.undone)
+local rev=LL:CurrentRevision()
+assert(not LL:AwardPlayer(audit,"A","not a link",true))
+assert(LL:CurrentRevision()==rev)
+assert(LL:AwardPlayer(audit,"A",item,true))
+index=#LL.db.history
+assert(LL:ToggleFreeze(audit,"D"))
+assert(not LL:UndoAward(index),"Intervening mutation must invalidate undo")
+assert(not LL:UndoAward(index-1))
+assert(LL:ToggleFreeze(audit,"D"))
+
+-- Repeated wins: undo restores both exact slots and prior raid-winning order.
+local ok,raidAudit=LL:StartRaid(audit,{"A","B","C","D","E"})
+assert(ok)
+assert(LL:AwardPlayer(raidAudit,"B",item,true))
+assert(LL:AwardPlayer(raidAudit,"D",item,true))
+local priorOrder=table.concat(LL:GetLadder(raidAudit).players,",")
+assert(LL:AwardPlayer(raidAudit,"B",item,true))
+index=#LL.db.history
+assert(LL:GetLadder(raidAudit).raid.awardCount==3)
+assert(LL:UndoAward(index))
+seq(raidAudit,priorOrder)
+assert(table.concat(LL:GetLadder(raidAudit).raid.awards,",")=="B,D")
+assert(LL:GetLadder(raidAudit).raid.awardCount==2)
+assert(LL:AwardPlayer(raidAudit,"E",recipe,false))
+assert(LL:GetLadder(raidAudit).raid.awardCount==2)
+index=#LL.db.history
+assert(LL:EndRaid(raidAudit))
+assert(not LL:UndoAward(index),"Merged session cannot be undone")
+assert(LL:IsFrozen(audit,"C"))
+identity("Latch Key Kids","Members",9)
+assert(not LL:UndoAward(index))
+LL:RefreshUI()
+click("Loot History")
+assert(LootLadderHistoryFrame:IsShown() and not findButton("Undo Award"))
+print("PASS: item link validation, award form, audit history, exception awards, safe undo, repeated raid wins, stale/merged and permission rejection.")
+
+-- Personal sandbox uses a local mutation revision as well, so undo cannot
+-- accidentally reverse a later edit while disconnected from guild sync.
+guilded=false;guild,rank,rankIndex=nil,nil,nil
+LL:RefreshGuildContext();LL:RefreshUI()
+assert(LL.context.personal)
+local ok,personal=LL:CreateLadder("Personal audit")
+assert(ok)
+assert(LL:AddPlayer(personal,"One") and LL:AddPlayer(personal,"Two"))
+local oldRevision=LL:CurrentRevision()
+assert(LL:AwardPlayer(personal,"One",item,true))
+assert(LL:CurrentRevision()==oldRevision+1)
+assert(LL:UndoAward(#LL.db.history))
+seq(personal,"One,Two")
+assert(LL:AwardPlayer(personal,"One",item,true))
+local i=#LL.db.history
+assert(LL:ToggleFreeze(personal,"Two"))
+assert(not LL:UndoAward(i))
+print("PASS: personal scope undo and stale mutation safety.")

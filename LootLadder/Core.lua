@@ -1,7 +1,7 @@
 -- Loot Ladder: named, ordered player lists.
 local addonName, LL = ...
 _G.LootLadder = LL
-LL.version = "0.5.4-alpha"
+LL.version = "0.5.5-alpha"
 
 local function clean(value)
     if type(value) ~= "string" then return nil end
@@ -179,25 +179,138 @@ function LL:RecordAward(data)
     return true, self.db.history[#self.db.history]
 end
 
--- Manual award: logs a priority change without claiming an item was transferred.
-function LL:AwardPlayer(id, player, awardMode)
+-- Accept only ordinary item hyperlinks, not arbitrary WoW escape sequences.
+-- A blank field keeps manual priority-only awards available.
+function LL:ParseLootLink(value)
+    if issecretvalue and issecretvalue(value) then return false,"Item link is unavailable." end
+    if value==nil or value=="" then return true,nil,nil end
+    if type(value)~="string" or #value>1024 or value:find("%c") then
+        return false,"Paste or Shift-click a valid item link."
+    end
+    local raw=value:match("^ *(.-) *$")
+    if raw=="" then return true,nil,nil end
+    local color,payload,label=raw:match("^(|c%x%x%x%x%x%x%x%x)|H(item:[%d:%-]+)|h%[([^|%[%]]+)%]|h|r$")
+    if not payload then color,payload,label=raw:match("^(|cnIQ%d:)|H(item:[%d:%-]+)|h%[([^|%[%]]+)%]|h|r$") end
+    if not payload then payload,label=raw:match("^|H(item:[%d:%-]+)|h%[([^|%[%]]+)%]|h$") end
+    local idText,tail
+    if payload then idText,tail=payload:match("^item:(%d+)(.*)$") end
+    local id=tonumber(idText)
+    if not id or id<1 or id>2147483647 or (tail~="" and not tail:match("^:")) or #label>160 then return false,"Paste or Shift-click a valid item link." end
+    local link=(color or "").."|H"..payload.."|h["..label.."]|h"..(color and "|r" or "")
+    return true,link,id,label
+end
+
+-- Manual award: records the decision, not a physical item transfer.
+function LL:AwardPlayer(id, player, itemLink, charge)
     if not self:Can("award") then return false, "You do not have permission for this action." end
     local ladder = id and self:GetLadder(id)
     local position = ladder and self:FindPosition(id, player)
     if not position then return false, "Player not found on this ladder." end
     local recipient = ladder.players[position]
+    if self:IsFrozen(id,recipient) then return false,"Player is frozen or absent and cannot receive ladder loot." end
+    local valid,link,itemID=self:ParseLootLink(itemLink)
+    if not valid then return false,link end
+    if charge~=nil and type(charge)~="boolean" then return false,"Invalid award type." end
+    charge=charge~=false
+    if #self.db.history>=20000 then return false,"Loot history is full; export/recovery is required before further awards." end
+    local priorWin=0
+    if charge and ladder.raid then
+        for i,n in ipairs(ladder.raid.awards) do if n==recipient then priorWin=i;break end end
+    end
     local ok, entry = self:RecordAward({
-        recipient = recipient, ladderID = id, charge = true,
-        mode = awardMode or "guild",
+        recipient = recipient, ladderID = id, charge = charge,
+        itemLink=link,itemID=itemID,mode = "guild",
         recipientIsGuild = true,
-        note = "Manual ladder award; item not specified.",
+        note = link and (charge and "Manual loot award." or "Manual exception; priority unchanged.") or "Manual award; item not specified.",
     })
     if ok then
         entry.manual = true
         entry.positionBefore = position
         entry.positionAfter = self:FindPosition(id, recipient)
+        if charge and ladder.raid then entry.priorRaidWin=priorWin end
     end
     return ok, entry
+end
+
+-- Undo is intentionally single-step and revision-bound. The exact rotation
+-- can be inverted when no roster, freeze, award or other mutation intervened.
+function LL:UndoAwardState(ladders,history,index,rev,actor,stamp)
+    if type(index)~="number" or index~=#history or index<1 then return false,"Only the latest award can be undone." end
+    local h=history[index]
+    if not h or h.undone or h.awardRevision~=rev then
+        return false,"Undo is no longer safe; the award is old or the ladder has changed."
+    end
+    local l=ladders[h.ladderID]
+    if not l or type(h.positionBefore)~="number" or type(h.positionAfter)~="number" then
+        return false,"The original ladder or positions are unavailable."
+    end
+    if h.raidSessionID and (not l.raid or h.raidSessionID~=h.ladderID or l.raid.masterID~=h.masterLadderID) then
+        return false,"The raid has already been merged."
+    end
+    local result,restoredWins
+    if h.charged then
+        local slots,movable={},{}
+        local before,after
+        for i,n in ipairs(l.players) do
+            local k=n:lower()
+            if not ((l.frozen and l.frozen[k]) or (l.raid and l.raid.absent and l.raid.absent[k])) then
+                slots[#slots+1]=i;movable[#movable+1]=n
+                if i==h.positionBefore then before=#slots end
+                if i==h.positionAfter then after=#slots end
+            end
+        end
+        if not before or not after or after~=#slots or before>after or movable[after]~=h.chargedPlayer then
+            return false,"The saved rotation cannot be reversed safely."
+        end
+        local winner=table.remove(movable,after)
+        table.insert(movable,before,winner)
+        result={}
+        for i,n in ipairs(l.players) do result[i]=n end
+        for i,k in ipairs(slots) do result[k]=movable[i] end
+        if l.raid then
+            local r=l.raid
+            local prior=h.priorRaidWin
+            if type(prior)~="number" or prior~=math.floor(prior) or prior<0 or prior>#r.awards
+                or r.awardCount<1 or r.awards[#r.awards]~=winner then
+                return false,"Raid award history cannot be reversed safely."
+            end
+            restoredWins={}
+            for i=1,#r.awards-1 do restoredWins[i]=r.awards[i] end
+            if prior>0 then table.insert(restoredWins,prior,winner) end
+        end
+    elseif h.positionBefore~=h.positionAfter or l.players[h.positionBefore]~=h.recipient then
+        return false,"The recorded recipient position changed."
+    end
+    if result then l.players=result end
+    if restoredWins then
+        l.raid.awards=restoredWins;l.raid.awardCount=l.raid.awardCount-1
+    end
+    h.undone=true;h.undoneBy=actor;h.undoneAt=stamp
+    return true,"Award undone; history retained."
+end
+
+function LL:CanUndoAward(index,actor,override)
+    if not self:Can("award") then return false,"Award permission required." end
+    local h=self.db.history[index]
+    if not h or index~=#self.db.history or h.undone or h.awardRevision~=self:CurrentRevision() then
+        return false,"Only the latest unchanged award can be undone."
+    end
+    if not self.db.ladders[h.ladderID] then return false,"The original ladder is closed." end
+    actor=actor or self:CharacterUnitName("player")
+    if not self:ValidCharacterName(actor) then return false,"Unable to identify the undoing character." end
+    if override==nil then override=self.context and (self.context.personal or self:Can("permissions")) end
+    if not override and not self:SameCharacterIdentity(h.actor,actor) then
+        return false,"Only the awarding officer or guild master can undo this award."
+    end
+    if h.raidSessionID and not self:CanOperateRaid(h.ladderID,actor,override) then
+        return false,"Only the session owner or guild master can undo this award."
+    end
+    return true
+end
+
+function LL:UndoAward(index,actor,stamp)
+    if not self:Can("award") then return false,"Award permission required." end
+    return self:UndoAwardState(self.db.ladders,self.db.history,index,self:CurrentRevision(),actor,stamp)
 end
 
 function LL:Print(message)

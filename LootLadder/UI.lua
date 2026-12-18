@@ -14,6 +14,12 @@ local inputScope, inputRevision
 local syncButton, syncStatus
 local raidButton, raidInfo, raidRefreshButton, guestHeading
 local guestRows={}
+local awardFrame, awardEdit, awardCharge, awardDetails, awardPreview, awardError, awardConfirm
+local awardData
+local historyFrame, historyButton, historyContent, historyFilter, historyPageText, historyNewer, historyOlder, historyUndo, historyHint, historyEmpty
+local historyRows,historyIndices={},{}
+local historyPage,historySelectedOnly=1,false
+local HISTORY_PAGE=7
 
 local function button(parent, label, width, height)
     local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
@@ -55,6 +61,195 @@ end
 
 local function showControl(control, allowed)
     if allowed then control:Show() else control:Hide() end
+end
+
+local function lootItemLabel(h)
+    local valid,link=LL:ParseLootLink(h.itemLink)
+    return (valid and link) or (h.itemLink and "Item link unavailable" or "Item not specified")
+end
+
+local function formatTime(stamp)
+    if type(stamp)=="number" and date then
+        local ok,result=pcall(date,"%m/%d %H:%M",stamp)
+        if ok and type(result)=="string" then return result end
+    end
+    return "Unknown date"
+end
+
+local function updateAwardPreview()
+    if not awardData then return end
+    local ok,link=LL:ParseLootLink(awardEdit:GetText())
+    awardPreview:SetText(ok and (link or "Manual award (no item linked)") or "|cffff7777Invalid item link|r")
+    awardConfirm:SetEnabled(ok and LL:CanEditNow()==true and LL:Can("award"))
+end
+
+local function openAward(id,name)
+    local ladder=LL:GetLadder(id)
+    if not ladder or not LL:Can("award") or LL:IsFrozen(id,name) or LL:RaidRosterPending(id)
+        or LL:CanEditNow()~=true then return end
+    if ladder.raid and not LL:CanOperateRaid(id) then return end
+    local allowed=LL:CheckLadderMutation(id,"award")
+    if not allowed then return end
+    awardData={id=id,name=name,scope=LL:Scope(),rev=LL:CurrentRevision()}
+    awardDetails:SetText(name.."  |  "..ladder.name.."  |  Position "..tostring(LL:FindPosition(id,name)))
+    awardEdit:SetText("")
+    awardCharge:SetChecked(true)
+    awardError:SetText("")
+    awardFrame:Show()
+    awardEdit:SetFocus()
+    updateAwardPreview()
+end
+
+local function submitAward()
+    local d=awardData
+    if not d or not LL:SameScope(d.scope) then awardFrame:Hide();return end
+    if not LL:SameRevision(d.rev) or LL:RaidRosterPending(d.id) then
+        awardFrame:Hide();LL:Print("Ladder or raid roster changed; reopen Award Loot.");return
+    end
+    local ok,msg,pending=LL:AwardPlayer(d.id,d.name,awardEdit:GetText(),not not awardCharge:GetChecked())
+    if not ok then awardError:SetText(msg or "Award could not be recorded.");return end
+    LL:Print(pending and msg or (awardCharge:GetChecked() and d.name.." — award recorded; rotated." or d.name.." — award recorded; priority unchanged."))
+    awardFrame:Hide()
+    LL:RefreshUI()
+end
+
+function LL:RefreshLootHistory()
+    if not historyFrame or not historyFrame:IsShown() then return end
+    if not self:Scope() then historyFrame:Hide();return end
+    local history=self.db.history
+    local selected=self.db.settings.selectedLadder
+    local ladder=self:GetLadder(selected)
+    historyIndices={}
+    for i=#history,1,-1 do
+        local h=history[i]
+        if not historySelectedOnly or h.ladderID==selected or h.masterLadderID==selected then
+            historyIndices[#historyIndices+1]=i
+        end
+    end
+    local pageCount=math.max(1,math.ceil(#historyIndices/HISTORY_PAGE))
+    historyPage=math.max(1,math.min(historyPage,pageCount))
+    historyFilter:SetText(historySelectedOnly and "Selected ladder" or "All ladders")
+    historyPageText:SetText("Page "..historyPage.." / "..pageCount.."  |  "..#historyIndices.." awards")
+    historyNewer:SetEnabled(historyPage>1)
+    historyOlder:SetEnabled(historyPage<pageCount)
+    historyEmpty:SetText(historySelectedOnly and "No recorded awards for this ladder." or "No loot awards recorded yet.")
+    showControl(historyEmpty,#historyIndices==0)
+    local latestVisible=false
+    for rowIndex=1,HISTORY_PAGE do
+        local i=historyIndices[(historyPage-1)*HISTORY_PAGE+rowIndex]
+        local row=historyRows[rowIndex]
+        if i then
+            local h=history[i]
+            local label=lootItemLabel(h)
+            row.item:SetText(label)
+            row.item:SetTextColor(h.undone and .65 or 1,h.undone and .65 or .92,h.undone and .65 or .75)
+            local state=h.undone and "|cffff7777UNDONE|r" or (h.charged==true and "|cffefcf75CHARGED|r" or (h.charged==false and "|cff89d5a0NO ROTATION|r" or "LEGACY"))
+            row.detail:SetText(h.recipient.."  |  "..(h.ladderName or h.raid or "Unknown ladder").."  |  "..formatTime(h.timestamp))
+            local change=h.positionBefore and h.positionAfter and ("Position "..h.positionBefore.." > "..h.positionAfter) or "Position unavailable"
+            row.audit:SetText(state.."  |  "..change.."  |  "..(h.undone and ("Undone by "..(h.undoneBy or "?").." "..formatTime(h.undoneAt)) or ("By "..(h.actor or "Unknown"))))
+            local valid,link=self:ParseLootLink(h.itemLink)
+            row.link=valid and link or nil
+            row:Show()
+            if i==#history then latestVisible=true end
+        else row.link=nil;row:Hide() end
+    end
+    showControl(historyUndo,self:Can("award"))
+    local can,why=self:CanUndoAward(#history)
+    historyUndo:SetEnabled(latestVisible and can and self:CanEditNow()==true)
+    local hint=historySelectedOnly and ("Showing "..(ladder and ladder.name or "selected ladder")) or "Showing all recorded awards"
+    if self:Can("award") then
+        if can and latestVisible then hint="Undo available for the latest award."
+        elseif not latestVisible then hint="Show the newest award to undo it."
+        else hint=why or "Undo unavailable." end
+    end
+    historyHint:SetText(hint)
+end
+
+local function initializeLootWindows()
+    awardFrame=CreateFrame("Frame","LootLadderAwardFrame",frame,"BackdropTemplate")
+    awardFrame:SetSize(480,278);awardFrame:SetPoint("CENTER");awardFrame:SetFrameStrata("FULLSCREEN_DIALOG")
+    awardFrame:EnableMouse(true)
+    awardFrame:SetBackdrop({bgFile="Interface\\DialogFrame\\UI-DialogBox-Background",edgeFile="Interface\\Tooltips\\UI-Tooltip-Border",edgeSize=16,insets={left=4,right=4,top=4,bottom=4}})
+    awardFrame:Hide()
+    local title=text(awardFrame,"GameFontNormalLarge");title:SetPoint("TOP",0,-18);title:SetText("Award Loot")
+    local close=CreateFrame("Button",nil,awardFrame,"UIPanelCloseButton");close:SetPoint("TOPRIGHT",-3,-3)
+    awardDetails=text(awardFrame,"GameFontHighlight");awardDetails:SetPoint("TOP",0,-47);awardDetails:SetWidth(435)
+    local linkLabel=text(awardFrame,"GameFontNormalSmall");linkLabel:SetPoint("TOPLEFT",24,-82);linkLabel:SetText("Item link (optional) — Shift-click or paste")
+    awardEdit=CreateFrame("EditBox","LootLadderAwardItemEdit",awardFrame,"InputBoxTemplate")
+    awardEdit:SetSize(428,28);awardEdit:SetPoint("TOP",0,-102);awardEdit:SetAutoFocus(false);awardEdit:SetMaxLetters(1024)
+    awardPreview=text(awardFrame,"GameFontHighlightSmall");awardPreview:SetPoint("TOP",0,-135);awardPreview:SetWidth(430)
+    awardCharge=CreateFrame("CheckButton","LootLadderAwardCharge",awardFrame,"UICheckButtonTemplate")
+    awardCharge:SetSize(26,26);awardCharge:SetPoint("TOPLEFT",20,-166)
+    local chargeLabel=text(awardFrame,"GameFontHighlight");chargeLabel:SetPoint("LEFT",awardCharge,"RIGHT",3,0);chargeLabel:SetText("Move recipient to bottom of ladder")
+    local note=text(awardFrame,"GameFontHighlightSmall");note:SetPoint("TOPLEFT",25,-196);note:SetWidth(430);note:SetJustifyH("LEFT")
+    note:SetText("Uncheck for recipes and other exceptions. Records only; does not deliver loot.")
+    awardError=text(awardFrame,"GameFontHighlightSmall");awardError:SetPoint("TOP",0,-219);awardError:SetWidth(430);awardError:SetTextColor(1,.35,.35)
+    awardConfirm=button(awardFrame,"Record Award",140,26);awardConfirm:SetPoint("BOTTOMRIGHT",-24,14)
+    awardConfirm:SetScript("OnClick",submitAward)
+    local cancel=button(awardFrame,"Cancel Award",125,26);cancel:SetPoint("BOTTOMLEFT",24,14)
+    cancel:SetScript("OnClick",function() awardFrame:Hide() end)
+    awardEdit:SetScript("OnTextChanged",updateAwardPreview)
+    awardEdit:SetScript("OnEnterPressed",submitAward)
+    awardEdit:SetScript("OnEscapePressed",function() awardFrame:Hide() end)
+    awardFrame:SetScript("OnHide",function() awardEdit:ClearFocus();awardData=nil end)
+    if type(hooksecurefunc)=="function" then
+        local function insert(link)
+            if not awardFrame:IsShown() or not awardData or not awardEdit:HasFocus() then return end
+            local ok,itemLink=LL:ParseLootLink(link)
+            if ok and itemLink then awardEdit:SetText(itemLink) end
+        end
+        if type(ChatEdit_InsertLink)=="function" then pcall(hooksecurefunc,"ChatEdit_InsertLink",insert) end
+        if type(HandleModifiedItemClick)=="function" then
+            pcall(hooksecurefunc,"HandleModifiedItemClick",function(link)
+                if IsModifiedClick and IsModifiedClick("CHATLINK") then insert(link) end
+            end)
+        end
+    end
+
+    historyFrame=CreateFrame("Frame","LootLadderHistoryFrame",frame,"BackdropTemplate")
+    historyFrame:SetSize(550,535);historyFrame:SetPoint("CENTER");historyFrame:SetFrameStrata("FULLSCREEN_DIALOG")
+    historyFrame:EnableMouse(true)
+    historyFrame:SetBackdrop({bgFile="Interface\\DialogFrame\\UI-DialogBox-Background",edgeFile="Interface\\Tooltips\\UI-Tooltip-Border",edgeSize=16,insets={left=4,right=4,top=4,bottom=4}})
+    historyFrame:Hide()
+    local ht=text(historyFrame,"GameFontNormalLarge");ht:SetPoint("TOP",0,-18);ht:SetText("Loot History")
+    local hc=CreateFrame("Button",nil,historyFrame,"UIPanelCloseButton");hc:SetPoint("TOPRIGHT",-3,-3)
+    historyFilter=button(historyFrame,"All ladders",145,25);historyFilter:SetPoint("TOPLEFT",20,-45)
+    historyFilter:SetScript("OnClick",function() historySelectedOnly=not historySelectedOnly;historyPage=1;LL:RefreshLootHistory() end)
+    historyPageText=text(historyFrame,"GameFontHighlightSmall");historyPageText:SetPoint("TOPRIGHT",-22,-51)
+    historyContent=CreateFrame("Frame",nil,historyFrame);historyContent:SetPoint("TOPLEFT",18,-79);historyContent:SetSize(514,378)
+    historyEmpty=text(historyContent,"GameFontHighlight")
+    historyEmpty:SetPoint("TOP",0,-55);historyEmpty:Hide()
+    for i=1,HISTORY_PAGE do
+        local row=CreateFrame("Frame",nil,historyContent);row:SetSize(514,54);row:SetPoint("TOPLEFT",0,-(i-1)*54)
+        if i%2==1 then local bg=row:CreateTexture(nil,"BACKGROUND");bg:SetAllPoints();bg:SetColorTexture(.14,.11,.07,.5) end
+        row.item=text(row,"GameFontNormal");row.item:SetPoint("TOPLEFT",8,-3);row.item:SetWidth(498);row.item:SetJustifyH("LEFT")
+        row.detail=text(row,"GameFontHighlightSmall");row.detail:SetPoint("TOPLEFT",8,-20);row.detail:SetWidth(498);row.detail:SetJustifyH("LEFT")
+        row.audit=text(row,"GameFontHighlightSmall");row.audit:SetPoint("TOPLEFT",8,-35);row.audit:SetWidth(498);row.audit:SetJustifyH("LEFT")
+        for _,label in ipairs({row.item,row.detail,row.audit}) do
+            if label.SetWordWrap then label:SetWordWrap(false) end
+        end
+        row:EnableMouse(true)
+        row:SetScript("OnEnter",function(self)
+            if self.link and GameTooltip and GameTooltip.SetHyperlink then
+                GameTooltip:SetOwner(self,"ANCHOR_RIGHT");pcall(GameTooltip.SetHyperlink,GameTooltip,self.link);GameTooltip:Show()
+            end
+        end)
+        row:SetScript("OnLeave",function() if GameTooltip then GameTooltip:Hide() end end)
+        row:Hide();historyRows[i]=row
+    end
+    historyHint=text(historyFrame,"GameFontHighlightSmall");historyHint:SetPoint("BOTTOM",0,48);historyHint:SetWidth(510)
+    historyNewer=button(historyFrame,"Newer",90,25);historyNewer:SetPoint("BOTTOMLEFT",20,14)
+    historyOlder=button(historyFrame,"Older",90,25);historyOlder:SetPoint("LEFT",historyNewer,"RIGHT",6,0)
+    historyNewer:SetScript("OnClick",function() historyPage=historyPage-1;LL:RefreshLootHistory() end)
+    historyOlder:SetScript("OnClick",function() historyPage=historyPage+1;LL:RefreshLootHistory() end)
+    historyUndo=button(historyFrame,"Undo Award",135,25);historyUndo:SetPoint("BOTTOMRIGHT",-20,14)
+    historyUndo:SetScript("OnClick",function()
+        local i=#LL.db.history;local can=LL:CanUndoAward(i)
+        if not can or not LL:CanEditNow() then return end
+        local h=LL.db.history[i]
+        StaticPopup_Show("LOOTLADDER_UNDO_AWARD",h.recipient,lootItemLabel(h),{index=i,scope=LL:Scope(),rev=LL:CurrentRevision()})
+    end)
+    historyFrame:SetScript("OnHide",function() if GameTooltip then GameTooltip:Hide() end end)
 end
 
 local permissionColumns = {
@@ -200,6 +395,8 @@ function LL:RefreshUI()
     if lastScope ~= scope then
         if dialog and dialog:IsShown() then dialog:Hide() end
         if permissionsFrame and permissionsFrame:IsShown() then permissionsFrame:Hide() end
+        if awardFrame and awardFrame:IsShown() then awardFrame:Hide() end
+        if historyFrame and historyFrame:IsShown() then historyFrame:Hide() end
         lastSelected = nil
         setupOfferedScope = nil
     end
@@ -216,6 +413,7 @@ function LL:RefreshUI()
     showControl(newButton,self:Can("create"))
     showControl(removeButton,self:Can("delete"))
     showControl(permissionButton,self:Can("permissions"))
+    showControl(historyButton,ctx~=nil)
     local selected = db.settings.selectedLadder
     local ladder = self:GetLadder(selected)
     local session=ladder and ladder.raid
@@ -235,7 +433,7 @@ function LL:RefreshUI()
         local master=db.ladders[session.masterID]
         local absent=0
         for _ in pairs(session.absent or {}) do absent=absent+1 end
-        raidInfo:SetText("Master: "..(master and master.name or "Unknown").."\nOwner: "..session.owner.."  |  Awards: "..session.awardCount.."  |  Winners: "..#session.awards
+        raidInfo:SetText("Master: "..(master and master.name or "Unknown").."\nOwner: "..session.owner.."  |  Charged: "..session.awardCount.."  |  Winners: "..#session.awards
             .."\nPresent: "..(#ladder.players-absent).." ranked  |  Absent: "..absent.."  |  Guests: "..#(session.guests or {})..(rosterPending and "  |  Refresh needed" or ""))
     elseif ladder then
         local label=permanent and "Permanent Master Ladder" or "Master ladder"
@@ -276,8 +474,8 @@ function LL:RefreshUI()
     local wins={}
     if session then
         for _,entry in ipairs(db.history) do
-            if entry.raidSessionID==selected and entry.charged and type(entry.chargedPlayer)=="string" then
-                local key=entry.chargedPlayer:lower()
+            if entry.raidSessionID==selected and not entry.undone and type(entry.recipient)=="string" then
+                local key=entry.recipient:lower()
                 wins[key]=(wins[key] or 0)+1
             end
         end
@@ -321,7 +519,7 @@ function LL:RefreshUI()
             LL:RefreshUI()
         end)
         row.award:SetScript("OnClick", function()
-            StaticPopup_Show("LOOTLADDER_AWARD_PLAYER", name, ladder.name, {id=selected, name=name, scope=scope, rev=LL.CurrentRevision and LL:CurrentRevision()})
+            if LL:SameScope(scope) then openAward(selected,name) end
         end)
         row.remove:SetScript("OnClick", function()
             local targetID, targetName = selected, name
@@ -356,6 +554,8 @@ function LL:RefreshUI()
     listContent:SetHeight(math.max(30,height))
     if lastSelected ~= selected then listScroll:SetVerticalScroll(0) end
     lastSelected = selected
+    self:RefreshLootHistory()
+    if awardFrame and awardFrame:IsShown() then updateAwardPreview() end
     self:RefreshPermissions()
     self:MaybeOpenGuildSetup()
 end
@@ -433,6 +633,15 @@ function LL:InitializeUI()
     refreshButton = button(frame,"Refresh Guild Data",165,26)
     refreshButton:SetPoint("TOPLEFT",20,-46)
     refreshButton:SetScript("OnClick",function() LL:RetryGuildData() end)
+
+    historyButton=button(frame,"Loot History",125,26)
+    historyButton:SetPoint("TOPRIGHT",-20,-46)
+    historyButton:SetScript("OnClick",function()
+        if not LL:Scope() then return end
+        if historyFrame:IsShown() then historyFrame:Hide() else
+            historyPage=1;historySelectedOnly=false;historyFrame:Show();LL:RefreshLootHistory()
+        end
+    end)
 
     status = text(frame,"GameFontHighlightSmall")
     status:SetPoint("TOPLEFT",20,-78)
@@ -557,9 +766,12 @@ function LL:InitializeUI()
     dialog:SetScript("OnHide", function() edit:ClearFocus(); submitAction = nil end)
 
     initializePermissions()
+    initializeLootWindows()
     frame:SetScript("OnHide",function()
         dialog:Hide()
         permissionsFrame:Hide()
+        awardFrame:Hide()
+        historyFrame:Hide()
         setupOfferedScope = nil
     end)
     frame:SetScript("OnUpdate",function(_,elapsed)
@@ -639,20 +851,19 @@ function LL:InitializeUI()
         timeout=0,whileDead=true,hideOnEscape=true,preferredIndex=3,
     }
 
-    StaticPopupDialogs["LOOTLADDER_AWARD_PLAYER"] = {
-        text = "Award loot to %s and move them to the lowest unfrozen position in %s?",
-        button1 = "Award Loot",
-        button2 = "Cancel",
-        OnAccept = function(self, data)
-            data = data or self.data
-            if not data or not data.id or not LL:SameScope(data.scope) then return end
-            if LL.SameRevision and not LL:SameRevision(data.rev) then LL:Print("Ladder changed; retry.");return end
-            if LL:RaidRosterPending(data.id) then LL:Print("Wait for the raid roster update or click Refresh Raid Roster.");return end
-            local ok, message, pending = LL:AwardPlayer(data.id, data.name)
-            LL:Print(ok and not pending and (data.name .. " moved to the lowest unfrozen position.") or message)
+    StaticPopupDialogs["LOOTLADDER_UNDO_AWARD"]={
+        text="Undo the recorded award to %s?\n%s\nRestores ladder priority, but cannot take back items. History remains.",
+        button1="Undo",button2="Cancel",
+        OnAccept=function(self,data)
+            data=data or self.data
+            if not data or not LL:SameScope(data.scope) or not LL:SameRevision(data.rev) then
+                LL:Print("Ladder changed; undo refused.");return
+            end
+            local ok,message=LL:UndoAward(data.index)
+            LL:Print(message or (ok and "Award undone." or "Undo unavailable."))
             LL:RefreshUI()
         end,
-        timeout = 0, whileDead = true, hideOnEscape = true, preferredIndex = 3,
+        timeout=0,whileDead=true,hideOnEscape=true,preferredIndex=3,
     }
 
     StaticPopupDialogs["LOOTLADDER_REMOVE_PLAYER"] = {

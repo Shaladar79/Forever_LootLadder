@@ -59,7 +59,7 @@ local function deliver()
     local incoming=bus;bus={}
     for _,msg in ipairs(incoming) do
         for _,c in ipairs(clients) do
-            if c.online and not (c.dropDelta and msg[2]:match("^5~D~")) then c.ll.sync:receive(table.unpack(msg)) end
+            if c.online and not (c.dropDelta and msg[2]:match("^6~D~")) then c.ll.sync:receive(table.unpack(msg)) end
         end
     end
 end
@@ -117,7 +117,7 @@ assert(same(gm,m) and same(gm,l))
 assert(gm.ll:ToggleFreeze("1","E"))
 local queued=clone(gm.ll.sync.queue)
 local prev=v.ll:CurrentRevision()
-for _,q in ipairs(queued) do v.ll.sync:receive("LootLadder054",q.msg,"GUILD","Member") end
+for _,q in ipairs(queued) do v.ll.sync:receive("LootLadder055",q.msg,"GUILD","Member") end
 assert(v.ll:CurrentRevision()==prev)
 waitFor(function() return connected(v) and same(gm,v) and connected(m) end,500)
 assert(v.ll:IsFrozen("1","E"))
@@ -163,7 +163,7 @@ assert(gm.ll:AddPlayer("1","Latest"))
 waitFor(function() return connected(v) and same(gm,v) end,600)
 local latest=v.ll:CurrentRevision()
 for i=#oldSnapshot,1,-1 do
-    v.ll.sync:receive("LootLadder054",oldSnapshot[i].msg,"GUILD","Master")
+    v.ll.sync:receive("LootLadder055",oldSnapshot[i].msg,"GUILD","Master")
 end
 assert(v.ll:CurrentRevision()==latest and same(gm,v))
 -- No peer takeover or offline officer mutation.
@@ -421,3 +421,59 @@ waitFor(newReady,600)
 assert(order(w,newMaster)=="C,D,E,F,B,A")
 assert(not w.ll:GetLadder(dynamicID))
 print("PASS: synchronized attendance, guests, late arrivals, remote owner-only refresh, absent award rejection, snapshot and merge.")
+
+-- The new item/audit schema must survive real wire encoding (including links)
+-- and a remote undo must restore the same positions and history on every client.
+roster[#roster+1]={"Other Officer","Raid Leaders",1}
+local other=client("Other Officer")
+waitFor(function() return connected(other) and other.ll:CurrentRevision()==g.ll:CurrentRevision() end,800)
+local ok,audit=g.ll:CreateLadder("Audit sync")
+assert(ok)
+for _,n in ipairs({"A","B","C","D","E"}) do assert(g.ll:AddPlayer(audit,n)) end
+assert(g.ll:ToggleFreeze(audit,"C"))
+waitFor(function() return newReady() and connected(other) and other.ll:CurrentRevision()==g.ll:CurrentRevision() end,800)
+local item="|cffa335ee|Hitem:19019:0:0:0|h[Test Sword]|h|r"
+local recipe="|cff0070dd|Hitem:12345:0:0|h[Test Recipe]|h|r"
+assert(o.ll:AwardPlayer(audit,"A",item,true))
+waitFor(function() return newReady() and connected(other) and other.ll:CurrentRevision()==g.ll:CurrentRevision() end,800)
+assert(order(w,audit)=="B,D,C,E,A")
+local index=#g.ll.db.history
+local h=w.ll.db.history[index]
+assert(h.itemLink==item and h.itemID==19019 and h.actor=="Leader Moon")
+assert(h.positionBefore==1 and h.positionAfter==5 and h.awardRevision==g.ll:CurrentRevision())
+assert(not w.ll:UndoAward(index))
+assert(not other.ll:UndoAward(index),"Non-awarding officer must not undo")
+assert(o.ll:UndoAward(index))
+waitFor(newReady,800)
+assert(order(w,audit)=="A,B,C,D,E" and order(g,audit)=="A,B,C,D,E")
+assert(w.ll.db.history[index].undone and w.ll.db.history[index].undoneBy=="Leader Moon")
+assert(not o.ll:UndoAward(index))
+assert(o.ll:AwardPlayer(audit,"B",recipe,false))
+waitFor(newReady,800)
+assert(order(w,audit)=="A,B,C,D,E")
+local noCharge=#g.ll.db.history
+assert(w.ll.db.history[noCharge].itemLink==recipe and w.ll.db.history[noCharge].charged==false)
+assert(g.ll:UndoAward(noCharge),"GM can undo officer award")
+waitFor(newReady,800)
+assert(w.ll.db.history[noCharge].undone and w.ll.db.history[noCharge].undoneBy=="Master Stone")
+assert(order(w,audit)=="A,B,C,D,E")
+-- A synchronized raid undo must also reverse last-win state, not just order.
+local raidUndo=tostring(g.ll.db.nextLadderID)
+assert(o.ll:StartRaid(audit,{"A","B","D","E"}))
+waitFor(newReady,800)
+assert(o.ll:AwardPlayer(raidUndo,"B",item,true));waitFor(newReady,800)
+assert(o.ll:AwardPlayer(raidUndo,"D",item,true));waitFor(newReady,800)
+local prior=order(w,raidUndo)
+assert(o.ll:AwardPlayer(raidUndo,"B",item,true));waitFor(newReady,800)
+assert(o.ll:UndoAward(#o.ll.db.history));waitFor(newReady,800)
+assert(order(w,raidUndo)==prior and w.ll:GetLadder(raidUndo).raid.awardCount==2)
+assert(table.concat(w.ll:GetLadder(raidUndo).raid.awards,",")=="B,D")
+assert(o.ll:EndRaid(raidUndo));waitFor(newReady,800)
+assert(order(w,audit)=="A,E,C,B,D")
+-- Fresh snapshot includes undone audit entries and live master order.
+w.online=false
+local auditViewer=client("Viewer Lake")
+waitFor(function() return connected(auditViewer) and auditViewer.ll:CurrentRevision()==g.ll:CurrentRevision() end,1200)
+assert(auditViewer.ll.db.history[index].undone and auditViewer.ll.db.history[noCharge].undone)
+assert(order(auditViewer,audit)=="A,E,C,B,D")
+print("PASS: item-linked guild requests, non-charge delta, remote and GM undo, unauthorized rejection, repeated raid winner rollback, fresh audit snapshot.")
