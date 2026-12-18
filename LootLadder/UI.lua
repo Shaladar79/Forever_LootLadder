@@ -11,7 +11,7 @@ local permissionDone, permissionTitle, refreshButton
 local setupOfferedScope, setupScope, ranksReady
 local openTime, themeTime = 0, 0
 local inputScope, inputRevision
-local syncButton, syncStatus
+local syncButton, syncStatus, hostButton
 local raidButton, raidInfo, raidRefreshButton, guestHeading
 local guestRows={}
 local awardFrame, awardEdit, awardCharge, awardDetails, awardPreview, awardError, awardConfirm
@@ -28,14 +28,14 @@ local helpPages={
 
 Guild masters: open Settings, assign rank permissions and save. Guild members may view synchronized ladders without editing.
 
-Press Sync to request the latest data. Wait for the guild master and current revision before making changes. The active guild and your access appear at the top of the window.
+Press Sync to request the latest data. Wait for the sync host and current revision before making changes. The active guild and your access appear at the top of the window.
 
 Guild Theme uses your own guild's tabard colors and emblem as a subtle background. Change opacity or turn it off at any rank; no preferences are synchronized.]]},
     {title="Master Ladders",body=[[The permanent Master Ladder holds your guild's overall loot priority. It cannot be deleted.
 
 Use + New Ladder for additional lists, such as Main Ladder T1 or Alt Ladder T1. Select a tab to work with that ladder.
 
-+ Add Player adds a character to the bottom. Enter their full name including surname. X removes a character. Remove Ladder deletes an additional list, not its history.
++ Add Player adds a character to the bottom. Enter their full name including surname. Edit corrects a name across ladders and loot recipients without moving its slot; merge affected raids first. X removes a character. Remove Ladder deletes an additional list, not its history.
 
 Freeze keeps a player's slot fixed. Players below them move past the frozen slot when another player wins loot. A locked master cannot be edited until its raid sessions are merged.]]},
     {title="Raid Sessions",body=[[Join a raid, select the appropriate master ladder and click Start Raid. Review the matched and unranked names, then confirm.
@@ -66,7 +66,9 @@ Undo Award restores the latest award only if no other committed change has occur
 For testing, the GM can use Clear Loot History after merging all open raid sessions. It permanently clears every record in this guild or personal scope, not positions or freezes. It also synchronizes to guild members.]]},
     {title="Guild Sync",body=[[Settings controls permissions by guild rank. Ordinary members can browse ladders, raid sessions and history. Officers may perform actions granted to their rank.
 
-The actual guild master's online client is the authoritative writer. An officer's edits are requests until the GM confirms them. Wait for Synced/current data and do not repeat a pending award. Keep the GM online during guild raids.
+The GM is the default writer. To raid without the GM, have an authorized officer press Sync, then the GM uses Sync Host to assign that character. After assignment, type /reload on the GM to save the handoff. Stay online until the officer shows Sync host and the GM shows Synced. Only the assigned host writes; other officers send requests. Never retry a pending award.
+
+The GM can request return using Sync Host; the host must be online and /reload to return its latest copy. Permissions and history reset require authority back on the GM. If you missed a handoff, enter the GM-designated host using Sync Host. No automatic takeover if both are offline.
 
 Only the session owner can refresh attendance from their group; the GM can award or merge a session. Use the same addon version when testing guild synchronization. /lootladder debug and /lootladder raiddebug help diagnose problems.]]},
 }
@@ -82,16 +84,17 @@ local function text(parent, font)
     return parent:CreateFontString(nil, "OVERLAY", font or "GameFontHighlight")
 end
 
-local function openInput(title, hint, action)
+local function openInput(title, hint, action, initial)
     LL:CloseThemeSettings()
     inputScope = LL:Scope()
     inputRevision = LL.CurrentRevision and LL:CurrentRevision()
     submitAction = action
     prompt:SetText(title)
-    edit:SetText("")
+    edit:SetText(initial or "")
     errorText:SetText(hint or "")
     dialog:Show()
     edit:SetFocus()
+    if initial then edit:HighlightText() end
 end
 
 local function submitInput()
@@ -207,7 +210,7 @@ function LL:RefreshLootHistory()
     end
     showControl(historyClear,self:CanManageLootHistory())
     local canClear=self:CanClearLootHistory()
-    historyClear:SetEnabled(canClear and self:CanEditNow()==true)
+    historyClear:SetEnabled(canClear and self:CanEditNow()==true and self:CanChangeSharedSettings())
     showControl(historyUndo,self:Can("award"))
     local can,why=self:CanUndoAward(#history)
     historyUndo:SetEnabled(latestVisible and can and self:CanEditNow()==true)
@@ -347,6 +350,7 @@ function LL:RefreshPermissions()
         "Choose rank permissions, then Save & Continue. Changes sync automatically."
         or "Guild rank permissions sync from the guild master.")
         or "Waiting for guild ranks. Use Refresh Ranks or open your guild roster.")
+    if not self:CanChangeSharedSettings() then permissionHint:SetText("Return sync authority to the GM before changing permissions.") end
     permissionDone:SetText(firstSetup and "Save & Continue" or "Done")
     permissionDone:SetEnabled(ranksReady or not firstSetup)
     for i,r in ipairs(ranks) do
@@ -376,7 +380,7 @@ function LL:RefreshPermissions()
             local key = col.key
             local check = row.checks[key]
             check:SetChecked(allowed[key] == true)
-            check:SetEnabled(index ~= 0)
+            check:SetEnabled(index ~= 0 and self:CanChangeSharedSettings())
             check:SetScript("OnClick",function(b)
                 local ok, message = LL:SetRankPermission(scope,index,name,key,not not b:GetChecked())
                 if not ok then LL:Print(message) end
@@ -425,7 +429,7 @@ local function initializePermissions()
     permissionRows = {}
     local note = text(permissionsFrame,"GameFontHighlightSmall")
     note:SetPoint("BOTTOM",0,45)
-    note:SetText("Players = add/remove. GM access is always enabled.")
+    note:SetText("Players = add/edit/remove. GM access is always enabled.")
     local refresh = button(permissionsFrame,"Refresh Ranks",140,26)
     refresh:SetPoint("BOTTOMLEFT",20,12)
     refresh:SetScript("OnClick",function() LL:RetryGuildData() end)
@@ -487,6 +491,7 @@ function LL:RefreshUI()
     if db.syncUpdated and date then syncLabel=syncLabel.." | Updated "..date("%m/%d %H:%M",db.syncUpdated) end
     syncStatus:SetText(syncLabel)
     showControl(syncButton,ctx and not ctx.personal and self.SyncNow~=nil)
+    showControl(hostButton,ctx and not ctx.personal)
     local editable = not self.CanEditNow or self:CanEditNow()==true
     newButton:SetEnabled(editable and self:Can("create"))
     showControl(refreshButton,not ctx)
@@ -571,14 +576,17 @@ function LL:RefreshUI()
             row:SetSize(495, 28)
             row.label = text(row)
             row.label:SetPoint("LEFT", 8, 0)
-            row.label:SetWidth(225)
+            row.label:SetWidth(206)
+            row.label:SetWordWrap(false)
             row.label:SetJustifyH("LEFT")
             row.remove = button(row, "X", 28, 24)
             row.remove:SetPoint("RIGHT", -8, 0)
-            row.award = button(row, "Award Loot", 108, 24)
-            row.freeze = button(row, "Freeze", 90, 24)
+            row.award = button(row, "Award Loot", 95, 24)
+            row.freeze = button(row, "Freeze", 76, 24)
+            row.edit = button(row, "Edit", 50, 24)
             row.freeze:SetPoint("RIGHT", row.remove, "LEFT", -6, 0)
-            row.award:SetPoint("RIGHT", row.freeze, "LEFT", -6, 0)
+            row.award:SetPoint("RIGHT", row.freeze, "LEFT", -5, 0)
+            row.edit:SetPoint("RIGHT", row.award, "LEFT", -5, 0)
             rows[i] = row
         end
         row:ClearAllPoints()
@@ -590,6 +598,15 @@ function LL:RefreshUI()
         showControl(row.award,self:Can("award"))
         showControl(row.freeze,self:Can("freeze"))
         showControl(row.remove,self:Can("manage") and not session)
+        showControl(row.edit,self:Can("manage") and not session)
+        row.edit:SetEnabled(listEditable and not session and self:Can("manage"))
+        row.edit:SetScript("OnClick",function()
+            if LL:SameScope(scope) then
+                openInput("Edit Character Name","Updates matching names on all ladders; keeps priority.",function(value)
+                    return LL:RenamePlayer(selected,name,value)
+                end,name)
+            end
+        end)
         row.freeze:SetText(absent and "Absent" or (frozen and "Unfreeze" or "Freeze"))
         row.label:SetTextColor(absent and 1 or (frozen and 0.45 or 1), absent and 0.65 or (frozen and 0.8 or 1), absent and 0.3 or 1)
         row.award:SetEnabled(listEditable and not frozen and not rosterPending and self:Can("award"))
@@ -731,6 +748,25 @@ function LL:InitializeUI()
     title:SetText("Loot Ladder")
     local close = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
     close:SetPoint("TOPRIGHT", -3, -3)
+    hostButton=button(frame,"Sync Host",108,24)
+    hostButton:SetPoint("TOPRIGHT",-40,-12)
+    hostButton:SetScript("OnClick",function()
+        if not LL.context or LL.context.personal then return end
+        if LL:Can("permissions") and LL:SyncHostName()=="" then
+            openInput("Assign Sync Host","Have the officer press Sync first. Enter full name; then /reload.",function(value)
+                local ok,msg=LL:AssignSyncHost(value);if ok then LL:Print(msg) end;return ok,msg
+            end)
+        elseif LL:Can("permissions") or LL:IsSyncHost() then
+            openInput("Return Sync to GM","Type RETURN to request or prepare handoff; departing host must /reload.",function(value)
+                if value:upper()~="RETURN" then return false,"Type RETURN to confirm." end
+                local ok,msg=LL:ReturnSyncHost();if ok then LL:Print(msg) end;return ok,msg
+            end)
+        else
+            openInput("Connect to Sync Host","If you missed the handoff, enter the GM's designated host.",function(value)
+                local ok,msg=LL:TrustSyncHost(value);if ok then LL:Print(msg) end;return ok,msg
+            end)
+        end
+    end)
 
     newButton = button(frame, "+ New Ladder", 105, 26)
     newButton:SetPoint("TOPLEFT", 20, -46)

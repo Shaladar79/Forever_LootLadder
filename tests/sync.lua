@@ -59,7 +59,7 @@ local function deliver()
     local incoming=bus;bus={}
     for _,msg in ipairs(incoming) do
         for _,c in ipairs(clients) do
-            if c.online and not (c.dropDelta and msg[2]:match("^7~D~")) then c.ll.sync:receive(table.unpack(msg)) end
+            if c.online and not (c.dropDelta and msg[2]:match("^8~D~")) then c.ll.sync:receive(table.unpack(msg)) end
         end
     end
 end
@@ -117,7 +117,7 @@ assert(same(gm,m) and same(gm,l))
 assert(gm.ll:ToggleFreeze("1","E"))
 local queued=clone(gm.ll.sync.queue)
 local prev=v.ll:CurrentRevision()
-for _,q in ipairs(queued) do v.ll.sync:receive("LootLadder057",q.msg,"GUILD","Member") end
+for _,q in ipairs(queued) do v.ll.sync:receive("LootLadder060",q.msg,"GUILD","Member") end
 assert(v.ll:CurrentRevision()==prev)
 waitFor(function() return connected(v) and same(gm,v) and connected(m) end,500)
 assert(v.ll:IsFrozen("1","E"))
@@ -163,7 +163,7 @@ assert(gm.ll:AddPlayer("1","Latest"))
 waitFor(function() return connected(v) and same(gm,v) end,600)
 local latest=v.ll:CurrentRevision()
 for i=#oldSnapshot,1,-1 do
-    v.ll.sync:receive("LootLadder057",oldSnapshot[i].msg,"GUILD","Master")
+    v.ll.sync:receive("LootLadder060",oldSnapshot[i].msg,"GUILD","Master")
 end
 assert(v.ll:CurrentRevision()==latest and same(gm,v))
 -- No peer takeover or offline officer mutation.
@@ -550,3 +550,111 @@ waitFor(function() return namedReady(o) and namedReady(other) and namedReady(aud
 assert(other.ll:EndRaid(second))
 waitFor(function() return namedReady(o) and namedReady(other) and namedReady(auditViewer) end,1000)
 print("PASS: distinct raid-leader tabs replicated across two independent officer sessions; verified owner permissions preserved.")
+
+-- Correct a name through a remote officer; update every matching master and
+-- historical recipient while preserving the slot and freeze, and reject a
+-- duplicate across another list before touching any data.
+local ok,renames=g.ll:CreateLadder("Rename copies")
+assert(ok and g.ll:AddPlayer(renames,"C") and g.ll:ToggleFreeze(renames,"C"))
+assert(g.ll:AddPlayer(renames,"Taken"))
+waitFor(function() return namedReady(o) and namedReady(other) and namedReady(auditViewer) end,1200)
+local oldOrder=order(g,audit)
+local oldRev=g.ll:CurrentRevision()
+assert(o.ll:RenamePlayer(audit,"C","Taken"))
+waitFor(function() return namedReady(o) and namedReady(other) end,1200)
+assert(g.ll:CurrentRevision()==oldRev and order(g,audit)==oldOrder)
+assert(o.ll:RenamePlayer(audit,"C","Correct Name"))
+waitFor(function() return namedReady(o) and namedReady(other) and namedReady(auditViewer) end,1200)
+assert(order(g,audit)==oldOrder:gsub("C","Correct Name"))
+assert(order(g,renames)=="Correct Name,Taken" and g.ll:IsFrozen(renames,"Correct Name"))
+assert(auditViewer.ll:IsFrozen(audit,"Correct Name"))
+assert(not auditViewer.ll:RenamePlayer(audit,"Correct Name","No"))
+assert(o.ll:RenamePlayer(audit,"A","A Corrected"))
+waitFor(function() return namedReady(o) and namedReady(other) and namedReady(auditViewer) end,1200)
+assert(g.ll.db.history[1].recipient=="A Corrected" and auditViewer.ll.db.history[1].recipient=="A Corrected")
+print("PASS: replicated cross-ladder name editing, collisions, preserved freeze/priority, history, rank checks.")
+
+-- Explicit transfer to one officer. A non-authorized member cannot be the
+-- host, and the GM relinquishes before the delegate starts writing.
+assert(not g.ll:AssignSyncHost("Viewer Lake"))
+assert(not other.ll:AssignSyncHost("Leader Moon"))
+advance(10);o.ll:SyncNow()
+waitFor(function() return namedReady(o) and #g.ll.sync.queue==0 and not g.ll.sync.snapshotWanted and
+    g.ll.sync.peerQueries["leader moon"] and now-g.ll.sync.peerQueries["leader moon"]<90 end,1200)
+local afterRename=g.ll:CurrentRevision()
+local ok,why=g.ll:AssignSyncHost("Leader Moon")
+assert(ok,why)
+assert(not g.ll.sync:master() and not o.ll.sync:master())
+assert(not g.ll:AddPlayer(audit,"Unsafe"))
+-- A client which has not received the transfer can still queue a request to
+-- the old writer, but it cannot locally commit it.
+local beforeTransfer=order(o,audit)
+o.ll:AddPlayer(audit,"Not yet");assert(order(o,audit)==beforeTransfer)
+advance(30);assert(not o.ll.sync:master())
+-- Simulate normal /reload saving the relinquished authority before T.
+g.online=false;g=client("Master Stone",clone(g.e.LootLadderDB))
+waitFor(function() return o.ll.sync:master() and connected(g) and connected(other) and connected(auditViewer) end,1500)
+assert(g.ll:CurrentRevision()==afterRename+1 and o.ll:CurrentRevision()==afterRename+1)
+assert(g.ll:SyncHostName()=="Leader Moon" and o.ll:IsSyncHost())
+assert(not g.ll:SetRankPermission(g.ll:Scope(),1,"Raid Leaders","award",false))
+g.online=false
+-- Delegate's local awards are committed; remote requests are serialized.
+assert(o.ll:AddPlayer(audit,"Host Added"))
+waitFor(function() return connected(other) and other.ll:CurrentRevision()==o.ll:CurrentRevision() end,1200)
+local hostRevision=o.ll:CurrentRevision()
+assert(other.ll:AwardPlayer(audit,"E",item,true))
+assert(o.ll:AwardPlayer(audit,"D",item,true)) -- stale remote request rejected
+waitFor(function() return not other.ll.sync.pending and connected(other) and
+    other.ll:CurrentRevision()==o.ll:CurrentRevision() and connected(auditViewer) end,1200)
+assert(o.ll:CurrentRevision()==hostRevision+1)
+assert(not auditViewer.ll:AwardPlayer(audit,"E"))
+local ok,hostRaid=o.ll:StartRaid(audit,{"A Corrected","B"})
+assert(ok)
+waitFor(function() return connected(other) and other.ll:CurrentRevision()==o.ll:CurrentRevision() end,1200)
+local officerRaid=tostring(o.ll.db.nextLadderID)
+assert(other.ll:StartRaid(audit,{"D","E"}))
+waitFor(function() return not other.ll.sync.pending and connected(other) and
+    other.ll:CurrentRevision()==o.ll:CurrentRevision() end,1200)
+assert(o.ll:GetLadder(officerRaid).raid.owner=="Other Officer")
+assert(not o.ll:AwardPlayer(officerRaid,"D"))
+assert(other.ll:AwardPlayer(officerRaid,"D",item,true))
+waitFor(function() return not other.ll.sync.pending and connected(other) and
+    other.ll:CurrentRevision()==o.ll:CurrentRevision() end,1200)
+assert(o.ll:AwardPlayer(hostRaid,"B",item,true))
+waitFor(function() return connected(other) and other.ll:CurrentRevision()==o.ll:CurrentRevision() end,1200)
+assert(other.ll:EndRaid(officerRaid))
+waitFor(function() return not other.ll.sync.pending and connected(other) and
+    other.ll:CurrentRevision()==o.ll:CurrentRevision() end,1200)
+assert(o.ll:EndRaid(hostRaid))
+waitFor(function() return connected(other) and other.ll:CurrentRevision()==o.ll:CurrentRevision() end,1200)
+-- A fresh member who missed the verified transfer must explicitly identify
+-- the designated host; no automatic trust of any officer's snapshot.
+roster[#roster+1]={"Fresh Member","Members",9}
+local fresh=client("Fresh Member")
+advance(60)
+assert(not connected(fresh) and not fresh.ll.sync:master())
+assert(not fresh.ll:TrustSyncHost("Fresh Member"))
+assert(fresh.ll:TrustSyncHost("Leader Moon"))
+waitFor(function() return connected(fresh) and fresh.ll:CurrentRevision()==o.ll:CurrentRevision() end,1500)
+assert(not fresh.ll.sync:master() and not fresh.ll.db.syncGrant)
+assert(order(fresh,audit)==order(o,audit))
+-- Missed/unauthenticated host packets or GM-offline timeouts cannot promote.
+o.online=false;advance(100)
+assert(not other.ll:AwardPlayer(audit,"E") and not other.ll.sync:master())
+o.online=true
+waitFor(function() return connected(other) and connected(fresh) end,1200)
+-- GM comes back as a viewer/requester, catching up before return.
+g.online=true
+waitFor(function() return connected(g) and g.ll:CurrentRevision()==o.ll:CurrentRevision() end,1500)
+assert(not g.ll.sync:master())
+assert(g.ll:ReturnSyncHost())
+waitFor(function() return o.ll.sync.preparedScopes[o.ll:Scope()]==true end,1500)
+assert(not g.ll.sync:master() and not o.ll.sync:master())
+o.online=false;o=client("Leader Moon",clone(o.e.LootLadderDB))
+waitFor(function() return g.ll.sync:master() and not o.ll.sync:master() and
+    connected(o) and connected(other) and connected(fresh) end,1500)
+assert(g.ll:SyncHostName()=="" and o.ll:SyncHostName()=="")
+assert(order(g,audit)==order(o,audit) and order(g,audit)==order(fresh,audit))
+assert(g.ll:AwardPlayer(audit,"E",item,true))
+waitFor(function() return connected(o) and connected(fresh) and o.ll:CurrentRevision()==g.ll:CurrentRevision() end,1200)
+print("PASS: explicit GM handoff, single host, offline GM awards and stale-request rejection, fresh member trust, no timeout takeover, GM catch-up and return.")

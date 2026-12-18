@@ -1,7 +1,7 @@
 -- Loot Ladder: named, ordered player lists.
 local addonName, LL = ...
 _G.LootLadder = LL
-LL.version = "0.5.8-alpha"
+LL.version = "0.6.0-alpha"
 
 local function clean(value)
     if type(value) ~= "string" then return nil end
@@ -88,6 +88,60 @@ function LL:RemovePlayer(id, player)
     if ladder.frozen then ladder.frozen[ladder.players[index]:lower()] = nil end
     table.remove(ladder.players, index)
     return true, player .. " removed."
+end
+
+-- Correct one exact character identity guild-wide, without moving positions.
+-- Open raids lock their source master; historical award actors are kept as
+-- originally recorded. Validate all collisions before mutating anything.
+function LL:RenamePlayerState(ladders,history,id,old,new)
+    if not self:ValidCharacterName(old) or not self:ValidCharacterName(new) then
+        return false,"Enter a valid character name (first and surname)."
+    end
+    local selected=ladders[id]
+    if not selected or selected.raid then return false,"Select a master ladder to edit names." end
+    local key,nextKey=old:lower(),new:lower()
+    local found=false
+    for _,n in ipairs(selected.players) do if n:lower()==key then found=true end end
+    if not found then return false,"Player not found." end
+    if old==new then return true,"Name unchanged.","unchanged" end
+    local affected={}
+    for lid,l in pairs(ladders) do
+        if not l.raid then
+            local pos,collision
+            for i,n in ipairs(l.players) do
+                if n:lower()==key then pos=i
+                elseif n:lower()==nextKey then collision=true end
+            end
+            if pos then
+                if collision then return false,"That name already exists on "..l.name.."." end
+                affected[lid]=pos
+            end
+        end
+    end
+    for _,l in pairs(ladders) do
+        if l.raid and affected[l.raid.masterID] then
+            return false,"Merge raids on the affected ladders before editing this name."
+        end
+    end
+    for lid,pos in pairs(affected) do
+        local l=ladders[lid]
+        l.players[pos]=new
+        if l.frozen and l.frozen[key] then
+            l.frozen[key]=nil;l.frozen[nextKey]=true
+        end
+    end
+    for _,h in ipairs(history) do
+        if type(h.recipient)=="string" and h.recipient:lower()==key then h.recipient=new end
+        if type(h.chargedPlayer)=="string" and h.chargedPlayer:lower()==key then h.chargedPlayer=new end
+    end
+    return true,old.." renamed to "..new.."."
+end
+
+function LL:RenamePlayer(id,old,new)
+    if not self:Can("manage") then return false,"You do not have permission to edit names." end
+    id=id or self.db.settings.selectedLadder
+    old=self:NormalizeCharacterName(old);new=self:NormalizeCharacterName(new)
+    return self:RenamePlayerState(self.db.ladders,self.db.history,id,old,new)
 end
 
 function LL:IsFrozen(id, player)

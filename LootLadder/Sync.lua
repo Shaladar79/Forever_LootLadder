@@ -1,7 +1,7 @@
--- Guild-only synchronization, protocol 7. The actual guild master is the sole
--- writer. Remote edits are requests carrying the revision the officer viewed.
+-- Guild-only synchronization, protocol 8. Exactly one designated writer.
+-- Durable explicit handoffs, never automatic timeout-based promotion.
 local addonName, LL = ...
-local PREFIX, VERSION = "LootLadder057", "7"
+local PREFIX, VERSION = "LootLadder060", "8"
 local CHUNK, MAX_BYTES, MAX_PARTS = 180, 240000, 1400
 local MAX_QUEUE, MAX_INCOMING = 2400, 32
 local unpack = unpack or table.unpack
@@ -228,14 +228,35 @@ local function validState(s)
     return true
 end
 
-local S={queue={},incoming={},seen={},requests={},counter=0,transport=false}
+local S={queue={},incoming={},seen={},requests={},counter=0,transport=false,preparedScopes={}}
 LL.sync=S
 function LL:CurrentRevision() return self.db and revision(self.db) or 0 end
 function LL:SameRevision(rev)
     return rev==nil or rev==self:CurrentRevision()
 end
+local realCan=LL.Can
+function S:gm()
+    return LL.context and not LL.context.personal and realCan(LL,"permissions")
+end
+local function epoch() return LL.db.syncEpoch or 0 end
+local function host() return LL.db.syncHost or "" end
+local function eligible(member,permissions)
+    if not member or member.index==0 then return false end
+    local p=LL:GetRankPermissions(member.index,member.rank,permissions)
+    return p.create==true and p.manage==true and p.award==true
+end
 function S:master()
-    return LL.context and not LL.context.personal and LL:Can("permissions")
+    if not LL.context or LL.context.personal then return false end
+    if host()=="" then return self:gm() end
+    if not LL.db.syncGrant or not sameName(host(),LL:CharacterUnitName("player")) then return false end
+    return realCan(LL,"create") and realCan(LL,"manage") and realCan(LL,"award")
+end
+local function authority(member)
+    if host()=="" then return member.index==0 end
+    return sameName(member.name,host())
+end
+local function currentPacket(p)
+    return p.epoch==epoch() and p.host==host()
 end
 function S:active()
     return LL.context and not LL.context.personal and LL:SameScope(LL:Scope())
@@ -267,20 +288,23 @@ function S:reset()
     self.queue={};self.incoming={};self.seen={};self.requests={}
     self.pending=nil;self.live=nil;self.remoteRev=nil;self.lastQuery=nil;self.needsSnapshot=nil
     self.lastBeat=nil;self.snapshotWanted=nil;self.problem=nil;self.lastSend=nil;self.sendError=nil
-    self.scope=LL:Scope();self.wasMaster=self:master() and true or false
-    if self.wasMaster then
+    self.scope=LL:Scope();self.wasGM=self:gm() and true or false
+    self.peerQueries={};self.lastGMQuery=nil;self.manualTrust=nil;self.returnWanted=nil;self.returnRequested=nil;self.transferWanted=nil
+    if LL.db and LL.db.syncTransfer and not LL.db.syncTransferConfirmed and not self.preparedScopes[self.scope] then self.transferWanted=true end
+    if self:master() then
         LL.db.syncRevision=revision(LL.db)
         LL.db.syncUpdated=LL.db.syncUpdated or time()
     end
 end
 function S:context()
-    local master=self:master() and true or false
-    if self.scope~=LL:Scope() or self.wasMaster~=master then self:reset() end
+    local gm=self:gm() and true or false
+    if self.scope~=LL:Scope() or self.wasGM~=gm then self:reset() end
 end
 function S:enqueue(kind,p)
     if not self.transport or not self:active() then return false end
     self:context()
     p.scope=LL:Scope()
+    if p.epoch==nil then p.epoch=epoch();p.host=host() end
     local ok,body=pcall(encode,p)
     if not ok or #body>MAX_BYTES then self.problem="Sync data exceeds supported size"; return false end
     local total=math.max(1,math.ceil(#body/CHUNK))
@@ -313,7 +337,7 @@ function S:query(force)
     if self:master() then if force then self.snapshotWanted=true end; return end
     for _,b in pairs(self.incoming) do if b.kind=="S" then return end end
     if self.lastQuery and clock()-self.lastQuery<8 then return end
-    if self:enqueue("Q",{rev=LL.db.syncRevision or -1,force=force==true}) then self.lastQuery=clock() end
+    if self:enqueue("Q",{rev=LL.db.syncRevision or -1,force=force==true,requestHost=self.manualTrust,returnHost=self.returnWanted==true}) then self.lastQuery=clock() end
 end
 function S:connected()
     return self.transport and self.live~=nil and clock()-self.live<75 and
@@ -329,15 +353,16 @@ function LL:SyncStatus()
     if not self.context then return "Waiting for guild data" end
     if self.context.personal then return "Personal only" end
     if not S.transport then return "Sync unavailable (addon messaging)" end
+    if S.preparedScopes[self:Scope()] then return "Handoff prepared | Type /reload to finish" end
     if S.problem then return S.problem end
     if S.sendError then return "Game chat delayed; retrying ("..S.sendError..")" end
     if S:master() then
-        return "Master | Rev "..revision(self.db)..(#S.queue>0 and " | Sending" or " | Ready")
+        return (S:gm() and "Master" or "Sync host").." | Rev "..revision(self.db)..(#S.queue>0 and " | Sending" or " | Ready")
     end
-    if S.pending then return "Awaiting GM confirmation | Rev "..revision(self.db) end
-    if S:connected() then return "Synced | Rev "..revision(self.db) end
+    if S.pending then return "Awaiting host confirmation | Rev "..revision(self.db) end
+    if S:connected() then return "Synced | Rev "..revision(self.db)..(host()~="" and " | Host: "..host() or "") end
     if S.live and clock()-S.live<75 then return "Receiving guild data..." end
-    return self.db.syncRevision~=nil and ("Cached | Rev "..revision(self.db).." | Waiting for GM") or "Waiting for GM sync"
+    return self.db.syncRevision~=nil and ("Cached | Rev "..revision(self.db).." | Waiting for "..(host()~="" and host() or "GM")) or "Waiting for sync host"
 end
 function LL:SyncNow()
     S:context()
@@ -348,14 +373,87 @@ function LL:SyncNow()
     self:RefreshUI()
 end
 
--- GM changes are atomic in revision order; only the guild master may publish
+-- Transfer authority, not just a permission. No client takes over on a
+-- timeout. The departing writer stores the immutable transfer and stops
+-- committing immediately; the successor must install that exact snapshot.
+function S:handoff(newHost)
+    if self.preparedScopes[LL:Scope()] then return false,"Type /reload to finish the prepared handoff first." end
+    if not self:active() or not self.transport then return false,"Sync unavailable." end
+    local returning=newHost==""
+    if returning then
+        -- A demoted designated host may still relinquish its copy to the GM.
+        if host()=="" or not LL.db.syncGrant or not sameName(host(),LL:CharacterUnitName("player")) then
+            return false,"Only the designated host can return authority."
+        end
+    elseif not self:gm() or not self:master() then return false,"Return authority to the GM first." end
+    if #self.queue>0 or self.pending or self.snapshotWanted then return false,"Wait until the sync queue is empty." end
+    if returning and (not self.lastGMQuery or clock()-self.lastGMQuery>90) then return false,"Have the GM press Sync or request Return first." end
+    local target
+    if not returning then
+        target=self:roster(newHost)
+        if not eligible(target) then return false,"Choose a guild member with Create, Players and Award permissions." end
+        if not self.peerQueries[keyName(target.name)] or clock()-self.peerQueries[keyName(target.name)]>90 then
+            return false,"Ask the new host to press Sync, then try again within 90 seconds."
+        end
+        newHost=target.name
+        if not LL:ValidCharacterName(newHost) then return false,"Host name is not available." end
+    end
+    local data=copy(state(LL.db))
+    if not validState(data) then return false,"Repair ladder data before transferring." end
+    local transfer={epoch=epoch()+1,host=newHost,previousHost=host(),rev=revision(LL.db)+1,
+        updated=time(),data=data}
+    transfer.scope=LL:Scope()
+    local encoded,body=pcall(encode,transfer)
+    if not encoded or #body>MAX_BYTES then return false,"Transfer exceeds sync size limit." end
+    -- WoW saves SavedVariables on reload/logout. Do not transmit the grant
+    -- from this Lua session; the next session proves the relinquishment was
+    -- saved normally before the successor can become the writer.
+    self.preparedScopes[LL:Scope()]=true
+    LL.db.syncEpoch,LL.db.syncHost,LL.db.syncGrant=transfer.epoch,newHost,false
+    LL.db.syncRevision,LL.db.syncUpdated=transfer.rev,transfer.updated
+    LL.db.syncTransfer=copy(transfer);LL.db.syncTransferConfirmed=nil
+    self.live=nil;self.remoteRev=nil;self.needsSnapshot=true;self.problem=nil
+    self.lastQuery=nil;self.returnWanted=nil
+    LL:RefreshUI()
+    return true,"Handoff prepared. Type /reload, then stay online until the new host is Synced."
+end
+function LL:SyncHostName() return host() end
+function LL:CanChangeSharedSettings()
+    return self.context and (self.context.personal or (S:gm() and S:master()))
+end
+function LL:IsSyncHost() return host()~="" and LL.db.syncGrant==true and sameName(host(),LL:CharacterUnitName("player")) end
+function LL:AssignSyncHost(name)
+    name=self:NormalizeCharacterName(name)
+    if not name then return false,"Enter the character's full name." end
+    return S:handoff(name)
+end
+function LL:ReturnSyncHost()
+    if S.preparedScopes[self:Scope()] then return false,"Type /reload to finish the prepared handoff first." end
+    if S:gm() and host()~="" then
+        S.returnWanted=true;S.lastQuery=nil;S:query(true)
+        return true,"Return requested. Wait for the host to transfer its current copy."
+    end
+    return S:handoff("")
+end
+function LL:TrustSyncHost(name)
+    if S:gm() or S:master() or S:connected() then return false,"Use regular Sync while connected." end
+    name=self:NormalizeCharacterName(name)
+    local member=name and S:roster(name)
+    if not member or member.index==0 or sameName(member.name,self:CharacterUnitName("player")) then
+        return false,"Enter the designated host's full guild character name (not yourself)."
+    end
+    S.manualTrust=member.name;S.lastQuery=nil;S:query(true)
+    return true,"Requested the named host's copy. Verify the host with your GM."
+end
+
+-- Changes are atomic in revision order; only the designated writer may publish
 -- changes. Use compact deltas (explicit edits, history append, permission map)
 -- and a full snapshot for initial sync/recovery.
 local raw={}
 local actions={CreateLadder="create",RemoveLadder="delete",AddPlayer="manage",
-    RemovePlayer="manage",ToggleFreeze="freeze",AwardPlayer="award",
+    RemovePlayer="manage",RenamePlayer="manage",ToggleFreeze="freeze",AwardPlayer="award",
     MoveToBottom="award",RecordAward="award",SetRankPermission="permissions",StartRaid="award",EndRaid="award",RefreshRaidRoster="award",UndoAward="award",ClearLootHistory="award"}
-local public={CreateLadder=true,RemoveLadder=true,AddPlayer=true,RemovePlayer=true,
+local public={CreateLadder=true,RemoveLadder=true,AddPlayer=true,RemovePlayer=true,RenamePlayer=true,
     ToggleFreeze=true,AwardPlayer=true,StartRaid=true,EndRaid=true,RefreshRaidRoster=true,UndoAward=true}
 local nesting=0
 local function makePatch(op,args,result,beforeHistory)
@@ -374,6 +472,8 @@ local function makePatch(op,args,result,beforeHistory)
         p.id=args[1]
     elseif op=="AddPlayer" then
         p.id=args[1];p.player=LL.db.ladders[p.id].players[#LL.db.ladders[p.id].players]
+    elseif op=="RenamePlayer" then
+        p.id=args[1];p.player=args[2];p.newName=args[3]
     elseif op=="RemovePlayer" then
         p.id=args[1];p.player=type(args[2])=="string" and args[2]:match("^%s*(.-)%s*$") or args[2]
     elseif op=="ToggleFreeze" then
@@ -404,6 +504,9 @@ local function applyPatch(data,p)
         if not integer(p.historyIndex,1,#data.history) or not LL:ValidCharacterName(p.undoneBy)
             or not integer(p.undoneAt,0,99999999999) or p.history~=nil then return false end
         return LL:UndoAwardState(data.ladders,data.history,p.historyIndex,p.rev-1,p.undoneBy,p.undoneAt)
+    elseif op=="RenamePlayer" then
+        if type(id)~="string" or not LL:ValidCharacterName(player) or not LL:ValidCharacterName(p.newName) then return false end
+        return LL:RenamePlayerState(data.ladders,data.history,id,player,p.newName)
     elseif op=="SetRankPermission" then
         if not validPermissions(p.permissions) then return false end
         data.permissions=p.permissions;return true
@@ -487,7 +590,7 @@ local function sessionTarget(op,args)
     if op=="UndoAward" then local h=LL.db.history[args[1]];return h and h.ladderID end
     if op=="RecordAward" then return type(args[1])=="table" and (args[1].ladderID or LL.db.settings.selectedLadder) end
     if op=="AwardPlayer" or op=="ToggleFreeze" or op=="EndRaid" or op=="MoveToBottom"
-        or op=="AddPlayer" or op=="RemovePlayer" or op=="RemoveLadder" or op=="RefreshRaidRoster" then return args[1] end
+        or op=="AddPlayer" or op=="RemovePlayer" or op=="RenamePlayer" or op=="RemoveLadder" or op=="RefreshRaidRoster" then return args[1] end
 end
 local function mayOperate(op,args,actor,override)
     if op=="UndoAward" then return LL:CanUndoAward(args[1],actor,override) end
@@ -501,9 +604,9 @@ local function mayOperate(op,args,actor,override)
     end
     return true
 end
-local function commit(op,args,actor,remote)
+local function commit(op,args,actor,remote,actorGM)
     if not LL:Can(actions[op]) then return false,"Permission denied." end
-    local allowed,message=mayOperate(op,args,actor,not remote)
+    local allowed,message=mayOperate(op,args,actor,actorGM==true or (not remote and (LL.context.personal or S:gm())))
     if not allowed then return false,message end
     local before=#LL.db.history
     -- Core methods call one another. Do not emit a second revision for nested
@@ -530,8 +633,7 @@ local function commit(op,args,actor,remote)
     end
     if LL.context and not LL.context.personal then
         if op=="ClearLootHistory" then
-            -- Publish the existing snapshot format so older 0.5.5 viewers
-            -- also receive the reset. There is no new remote request opcode.
+            -- Publish a full snapshot for this GM-only reset.
             S.snapshotWanted=true
         else
             local patch=makePatch(op,args,result,before)
@@ -542,13 +644,13 @@ local function commit(op,args,actor,remote)
 end
 function S:request(op,args)
     if not public[op] then return false,"This operation must be performed by the GM." end
-    if not self:connected() then return false,"Wait for the GM and current ladder data before editing." end
-    if self.pending then return false,"Another change is awaiting GM confirmation." end
+    if not self:connected() then return false,"Wait for the sync host and current ladder data before editing." end
+    if self.pending then return false,"Another change is awaiting host confirmation." end
     local id=tostring(time()).."."..tostring(math.floor(clock()*1000)).."."..tostring(self.counter+1)
     local packet={op=op,args=args,rev=revision(LL.db),req=id}
     if not self:enqueue("R",packet) then return false,"Unable to send request." end
     self.pending={id=id,when=clock(),op=op,targetID=args[1]}
-    return true,"Request sent to GM; waiting for confirmation.","pending"
+    return true,"Request sent to sync host; waiting for confirmation.","pending"
 end
 for op,action in pairs(actions) do
     local name,required=op,action
@@ -561,14 +663,21 @@ for op,action in pairs(actions) do
             local allowed,message=self:CanClearLootHistory()
             if not allowed then return false,message end
         end
+        if (name=="SetRankPermission" or name=="ClearLootHistory") and not self.context.personal and not S:master() then
+            return false,"Return sync authority to the GM before changing permissions or clearing history."
+        end
         local args={n=select("#",...),...}
         -- Resolve selected list locally; the GM may have a different tab open.
-        if name=="AddPlayer" or name=="RemovePlayer" or name=="ToggleFreeze" or name=="MoveToBottom" then
+        if name=="AddPlayer" or name=="RemovePlayer" or name=="RenamePlayer" or name=="ToggleFreeze" or name=="MoveToBottom" then
             args[1]=args[1] or self.db.settings.selectedLadder
         end
         if name=="AddPlayer" then
             args[2]=self:NormalizeCharacterName(args[2])
             if not args[2] then return false,"Enter a valid character name (first and surname)." end
+        end
+        if name=="RenamePlayer" then
+            args[2]=self:NormalizeCharacterName(args[2]);args[3]=self:NormalizeCharacterName(args[3]);args.n=3
+            if not args[2] or not args[3] then return false,"Enter a valid character name." end
         end
         if name=="StartRaid" then
             -- The third caller argument remains ignored (legacy ownership).
@@ -599,7 +708,7 @@ for op,action in pairs(actions) do
             if ok and name=="StartRaid" then self:TrackLocalRaid(result) end
             return ok,result
         end
-        local allowed,message=mayOperate(name,args,LL:CharacterUnitName("player"),false)
+        local allowed,message=mayOperate(name,args,LL:CharacterUnitName("player"),self:Can("permissions"))
         if not allowed then return false,message end
         return S:request(name,args)
     end
@@ -610,7 +719,7 @@ local function validRequest(p)
         or not stringOK(p.req,80) or not integer(p.rev,0,2147483646) then return false end
     local a=p.args
     local count=p.op=="CreateLadder" or p.op=="RemoveLadder" or p.op=="EndRaid" or p.op=="UndoAward"
-    count=count and 1 or (p.op=="AwardPlayer" and 4 or (p.op=="StartRaid" and 3 or 2))
+    count=count and 1 or (p.op=="AwardPlayer" and 4 or ((p.op=="StartRaid" or p.op=="RenamePlayer") and 3 or 2))
     if a.n~=count then return false end
     for k in pairs(a) do if k~="n" and not integer(k,1,count) then return false end end
     if p.op=="UndoAward" then return integer(a[1],1,20000) end
@@ -622,6 +731,7 @@ local function validRequest(p)
     end
     if p.op=="RefreshRaidRoster" then return LL:ValidRaidRoster(a[2]) end
     if count>=2 and (not LL:ValidCharacterName(a[2])) then return false end
+    if p.op=="RenamePlayer" then return LL:ValidCharacterName(a[3]) end
     if p.op=="AwardPlayer" then
         if type(a[3])~="string" or type(a[4])~="boolean" or not LL:ParseLootLink(a[3]) then return false end
     end
@@ -639,11 +749,17 @@ function S:handleRequest(p,sender,member)
         ok,msg=false,"Ladder changed; sync and retry the action.";self.snapshotWanted=true
     else
         local selected=LL.db.settings.selectedLadder
-        ok,msg=commit(p.op,p.args,member.name,true)
+        local previousCan=LL.Can
+        local permissions=LL:GetRankPermissions(member.index,member.rank)
+        -- Only during a validated synchronous request. Restore even on error.
+        LL.Can=function(_,action) return action=="permissions" and member.index==0 or permissions[action]==true end
+        local called,a,b=pcall(commit,p.op,p.args,member.name,true,member.index==0)
+        LL.Can=previousCan
+        ok,msg=called and a,called and b or "Action failed."
         if selected and LL.db.ladders[selected] then LL.db.settings.selectedLadder=selected end
     end
     local created=ok and (p.op=="CreateLadder" or p.op=="StartRaid" or p.op=="EndRaid") and msg or nil
-    if ok then msg="Change committed by GM." end
+    if ok then msg="Change committed by sync host." end
     self:enqueue("A",{req=p.req,target=sender,ok=ok==true,rev=revision(LL.db),created=created,message=type(msg)=="string" and msg or "Action failed."})
     LL:RefreshUI()
 end
@@ -661,15 +777,46 @@ local function install(s,rev,updated,initial)
     db.masterUpgradePending=nil
     LL:RefreshUI()
 end
+function S:handleTransfer(p,member)
+    if not authority(member) or p.previousHost~=host() or p.epoch~=epoch()+1
+        or not integer(p.rev,revision(LL.db)+1,2147483646) or not integer(p.updated,0,99999999999)
+        or not validState(p.data) or type(p.host)~="string" then return end
+    if p.host~="" then
+        if member.index~=0 or not LL:ValidCharacterName(p.host)
+            or not eligible(self:roster(p.host),p.data.permissions) then return end
+    elseif host()=="" then return end
+    if self.pending then LL:Print("Sync host changed. Check the latest ladder/history before retrying your request.") end
+    self.queue={};self.pending=nil;self.incoming={};self.live=nil;self.remoteRev=nil
+    self.problem=nil;self.needsSnapshot=nil;self.lastQuery=nil;self.lastBeat=nil
+    self.snapshotWanted=nil;self.manualTrust=nil;self.returnWanted=nil
+    LL.db.syncEpoch,LL.db.syncHost,LL.db.syncGrant=p.epoch,p.host,true
+    LL.db.syncTransfer=nil;LL.db.syncTransferConfirmed=nil
+    install(p.data,p.rev,p.updated,true)
+    if self:master() then self.snapshotWanted=true else self:query(true) end
+end
+function S:bootstrapHost(p,member)
+    -- A player who missed the GM's handoff can explicitly trust a named
+    -- guild officer's snapshot. This never grants writer rights to the viewer.
+    if self:gm() or not self.manualTrust or not sameName(member.name,self.manualTrust)
+        or p.host=="" or not sameName(member.name,p.host)
+        or not integer(p.epoch,epoch()+1,2147483646) or not integer(p.rev,LL.db.syncRevision and revision(LL.db)+1 or 0,2147483646)
+        or not integer(p.updated,0,99999999999) or not validState(p.data) or not eligible(member,p.data.permissions) then return false end
+    LL.db.syncEpoch,LL.db.syncHost,LL.db.syncGrant=p.epoch,p.host,false
+    LL.db.syncTransfer=nil;LL.db.syncTransferConfirmed=nil;self.manualTrust=nil;self.pending=nil;self.live=clock();self.remoteRev=p.rev
+    self.problem=nil;self.needsSnapshot=nil
+    install(p.data,p.rev,p.updated,true)
+    return true
+end
 function S:handleMaster(kind,p)
     if self:master() or not integer(p.rev,0,2147483646) then return end
     self.live=clock()
+    if LL.db.syncTransfer then LL.db.syncTransferConfirmed=true end
     self.remoteRev=math.max(self.remoteRev or 0,p.rev)
     local rev=revision(LL.db)
     if kind~="A" and LL.db.syncRevision~=nil and p.rev<rev then
         -- Delayed snapshots/deltas are harmless. A lower live heartbeat,
         -- however, indicates a potentially stale/restored master.
-        if kind=="H" then self.problem="GM copy is older; sync paused";self.needsSnapshot=true;LL:RefreshUI() end
+        if kind=="H" then self.problem="Host copy is older; sync paused";self.needsSnapshot=true;LL:RefreshUI() end
         return
     end
     if kind=="H" then
@@ -722,15 +869,16 @@ function S:receive(prefix,msg,channel,sender)
     if not safe(prefix) or not safe(msg) or not safe(channel) or not safe(sender) then return end
     if prefix~=PREFIX or channel~="GUILD" or type(msg)~="string" or #msg>255 or not self:active() then return end
     self:context()
-    local v,kind,id,i,total,check,part=msg:match("^([^~]+)~([HSDQRA])~([%d%.]+)~(%d+)~(%d+)~(%d+)~(.*)$")
+    local v,kind,id,i,total,check,part=msg:match("^([^~]+)~([HSDQRAT])~([%d%.]+)~(%d+)~(%d+)~(%d+)~(.*)$")
     i,total=tonumber(i),tonumber(total)
     if v~=VERSION or not id or #id>45 or not integer(i,1,MAX_PARTS) or not integer(total,i,MAX_PARTS) then return end
     local fromMaster=kind=="H" or kind=="S" or kind=="D" or kind=="A"
-    if fromMaster and self:master() or not fromMaster and not self:master() then return end
     local member=self:roster(sender)
     if not member then LL:RequestGuildData();return end
-    if fromMaster and member.index~=0 then return end
-    if not fromMaster and member.index==0 then return end
+    if fromMaster and not authority(member) and not (kind=="S" and (member.index==0 or (self.manualTrust and sameName(member.name,self.manualTrust)))) then return end
+    if kind=="T" and not authority(member) then return end
+    if kind=="R" and not self:master() then return end
+    if fromMaster and (self:master() or self.preparedScopes[LL:Scope()]) then return end
     local key=keyName(member.name)..":"..kind..":"..id
     if self.seen[key] then return end
     local b=self.incoming[key]
@@ -750,13 +898,40 @@ function S:receive(prefix,msg,channel,sender)
     local p=decode(body)
     if type(p)~="table" or p.scope~=LL:Scope() then return end
     self.seen[key]=clock()
-    if fromMaster then self:handleMaster(kind,p)
-    elseif kind=="R" then self:handleRequest(p,sender,member)
+    if not integer(p.epoch,0,2147483646) or type(p.host)~="string" then return end
+    if kind=="T" then self:handleTransfer(p,member)
+    elseif fromMaster then
+        if not currentPacket(p) then
+            if kind=="S" and member.index==0 and p.host=="" and p.epoch>epoch()
+                and integer(p.rev,LL.db.syncRevision and revision(LL.db)+1 or 0,2147483646) and integer(p.updated,0,99999999999) and validState(p.data) then
+                LL.db.syncEpoch,LL.db.syncHost,LL.db.syncGrant=p.epoch,"",false
+                LL.db.syncTransfer=nil;LL.db.syncTransferConfirmed=nil;self.pending=nil;self.manualTrust=nil
+                self.problem=nil;self.needsSnapshot=nil;self.live=clock();self.remoteRev=p.rev
+                install(p.data,p.rev,p.updated,true)
+            elseif kind=="S" then self:bootstrapHost(p,member) end
+            return
+        end
+        if not authority(member) or (host()~="" and not eligible(member)) then return end
+        self:handleMaster(kind,p)
+    elseif kind=="R" then
+        if currentPacket(p) then self:handleRequest(p,sender,member) end
     elseif kind=="Q" then
-        if p.force==true or p.rev~=revision(LL.db) then
-            -- A player who logged in mid-transfer may have missed early chunks;
-            -- schedule a single follow-up snapshot, rather than one per request.
-            self.snapshotWanted=true
+        self.peerQueries[keyName(member.name)]=clock()
+        local t=LL.db.syncTransfer
+        if t and t.epoch==epoch() and p.epoch==t.epoch-1 and p.host==t.previousHost
+            and not self:master() and not self.preparedScopes[LL:Scope()] then
+            self.transferWanted=true
+        end
+        if member.index==0 then
+            self.lastGMQuery=clock()
+            if p.returnHost==true and currentPacket(p) and LL:IsSyncHost() then
+                self.returnRequested=true
+                return
+            end
+        end
+        if not self:master() then return end
+        if p.requestHost and not sameName(p.requestHost,LL:CharacterUnitName("player")) then return end
+        if p.force==true or p.rev~=revision(LL.db) or not currentPacket(p) then self.snapshotWanted=true
         elseif #self.queue==0 then self:beat() end
     end
 end
@@ -774,24 +949,35 @@ function S:tick()
         end
         self.pending=nil;self.needsSnapshot=true;self.problem="Unconfirmed change; resync required"
         for i=#self.queue,1,-1 do if self.queue[i].request==id then table.remove(self.queue,i) end end
-        LL:Print("No GM confirmation. Sync before retrying; the request may have committed.")
+        LL:Print("No sync host confirmation. Sync before retrying; the request may have committed.")
         self:query(true);LL:RefreshUI()
     end
     if #self.queue==0 then
-        if self:master() then
+        if not self:master() then self.snapshotWanted=nil end
+        if self.returnRequested and not self.snapshotWanted then
+            self.returnRequested=nil
+            local ok,message=self:handoff("")
+            LL:Print(message)
+        end
+        if self.transferWanted and LL.db.syncTransfer and not self.preparedScopes[LL:Scope()] then
+            self.transferWanted=nil
+            self:enqueue("T",copy(LL.db.syncTransfer))
+        end
+        if #self.queue==0 and self:master() then
             if self.snapshotWanted then
                 self.snapshotWanted=nil
                 self:sendSnapshot()
             elseif not self.lastBeat or now-self.lastBeat>=15 then
                 self:beat();self.lastBeat=now
             end
-        elseif not self:connected() and (not self.lastQuery or now-self.lastQuery>=25) then
+        elseif (not self:connected() or self.returnWanted) and (not self.lastQuery or now-self.lastQuery>=25) then
             self:query(self.needsSnapshot==true);LL:RefreshUI()
         end
     end
     if #self.queue==0 or self.lastSend and now-self.lastSend<1.05 then return end
     local item=self.queue[1]
-    if not self:master() and now-item.created>85 then table.remove(self.queue,1);return end
+    if not self:master() and (item.kind=="D" or item.kind=="S" or item.kind=="A" or item.kind=="H") then table.remove(self.queue,1);return end
+    if not self:master() and item.kind~="T" and now-item.created>85 then table.remove(self.queue,1);return end
     self.lastSend=now
     local ok,result=pcall(self.send,PREFIX,item.msg,"GUILD")
     if ok and (result==nil or result==0 or result==true) then

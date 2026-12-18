@@ -108,10 +108,10 @@ local function rankKey(index, rank)
     return tostring(index) .. ":" .. rank
 end
 
-function LL:GetRankPermissions(index, rank)
+function LL:GetRankPermissions(index, rank, permissionMap)
     if not self.context or type(index) ~= "number" or type(rank) ~= "string" then return {} end
     if index == 0 then return defaults(self.context,index,rank) end
-    return self.db.permissions[rankKey(index,rank)] or defaults(self.context,index,rank)
+    return (permissionMap or self.db.permissions)[rankKey(index,rank)] or defaults(self.context,index,rank)
 end
 
 function LL:Can(action)

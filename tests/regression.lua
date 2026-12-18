@@ -813,3 +813,30 @@ assert(LL.context.personal and config.enabled and config.opacity==30)
 assert(LootLadderMainFrame.border[1]==1 and LootLadderMainFrame.border[2]==1)
 assert(LootLadderDB.settings.guildTheme==config)
 print("PASS: guild theme for all ranks/panels, local settings, opacity/toggle/reset, guild and personal fallback, cache and restricted/missing API handling.")
+
+-- In-place Edit button is available to an editor, not to read-only members,
+-- and opens an input prefilled with the original spelling.
+local ok,renameID=LL:CreateLadder("Rename UI")
+assert(ok and LL:AddPlayer(renameID,"Bad Spelling") and LL:AddPlayer(renameID,"Second Name"))
+assert(LL:ToggleFreeze(renameID,"Bad Spelling"))
+LL:RefreshUI()
+click("Edit")
+local renameInput
+for _,f in ipairs(frames) do
+    if f.kind=="EditBox" and f.value=="Bad Spelling" and f.focused then renameInput=f end
+end
+assert(renameInput,"Edit did not prefill the character name")
+renameInput:SetText("Good Spelling")
+renameInput.scripts.OnEnterPressed()
+seq(renameID,"Good Spelling,Second Name")
+assert(LL:IsFrozen(renameID,"Good Spelling"))
+assert(LL:RenamePlayer(renameID,"Good Spelling","good spelling"))
+assert(LL:IsFrozen(renameID,"good spelling"))
+seq(renameID,"good spelling,Second Name")
+assert(not LL:RenamePlayer(renameID,"good spelling","Second Name"))
+local ok,activeRename=LL:StartRaid(renameID,{"good spelling","Second Name"})
+assert(ok)
+assert(not LL:RenamePlayer(renameID,"good spelling","New Name"))
+assert(LL:EndRaid(activeRename))
+assert(LL:RenamePlayer(renameID,"good spelling","New Name"))
+print("PASS: Edit name button, prefilled input, case-only correction, duplicate refusal, open-raid lock and freeze preservation.")
